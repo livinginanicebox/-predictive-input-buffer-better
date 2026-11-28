@@ -202,9 +202,12 @@ The ghost copies the player's gravity and direction for both upright and upside-
   Every press now goes to the orb rules first, exactly like v3.3.
 - v3.6 ship orb reach: in ship, a press that already flies fine used to be left alone even when it flew straight
   past an orb you meant to hit. It is now offered to the orb search, and it is only ever moved for an orb timing
-  that clears the whole look-ahead - a press that was safe is never turned into a later death. The log says
-  `ORB ship reach +Nt (Mf): your ship press flew past the orb, holding it clicks the orb -> Kt (clears the look-ahead)`.
+  that clears the whole look-ahead - a press that was safe is never turned into a later death, and if no tick
+  inside the orb clears it, your press is delivered exactly as you made it. The log says
+  `ORB ship reach +Nt (Mf): your ship press flew past the orb, holding it clicks the orb -> Kt`.
   This is the Sweater Weather case: narrow ship corridors where the orb is the click and the safe-looking press is
   the wrong one.
 - v3.6 orb count: the log/`F8` export now says how many clicks this level were held onto an orb
   (`held onto an orb this level 17`), so orb buffering is a number you can watch instead of a feeling.
+  Settings left: `orb-align`, `orb-align-ground`, `orb-align-ticks` (how far ahead an orb is looked for),
+  `orb-timing` and `orb-assume-hit` - all of them on by default, and nothing answers before them.
