@@ -30,10 +30,10 @@ actually live, and the one that lives longest is what the game is then told to d
 
 Practice use only; do not use for verified or leaderboard runs. Auto-input features can act without an on-screen watermark.
 
-## Geometry Dash 2.2091 (Geode v6, v3.7)
+## Geometry Dash 2.2091 (Geode v6, v3.8)
 This build targets **Geometry Dash 2.2091** with **Geode 6.0.0 or newer**; it no longer loads on 2.2081. The 2.2091 port is a compatibility update, not a change of prediction rules - all v2.94 behaviour is the same.
 
-A ready-to-install binary is checked in at `package/basu.input-buffer.geode` (v3.7.0, built by the `build.yml` Windows job against Geode 6.0.0). Drop it into your Geode `mods` folder, or rebuild it yourself from source.
+A ready-to-install binary is checked in at `package/basu.input-buffer.geode` (v3.8.0, built by the `build.yml` Windows job against Geode 6.0.0). Drop it into your Geode `mods` folder, or rebuild it yourself from source.
 
 - 2.209 removed the replay path: `PlayLayer::init` is `(GJGameLevel*, bool dontCreateObjects)` now, so the level hook follows that signature.
 - Geode v6 dropped the `gd::` namespace (`gd::vector` is `std::vector`), and `Mod::getSaveDir()` returns an `asp::fs::Path`. Saved level memory, run-check recordings and `console-export.txt` still live in the same folder; the path is converted through its native form so Windows user names outside the ANSI codepage keep working.
@@ -207,6 +207,18 @@ The ghost copies the player's gravity and direction for both upright and upside-
   `ORB ship reach +Nt (Mf): your ship press flew past the orb, holding it clicks the orb -> Kt`.
   This is the Sweater Weather case: narrow ship corridors where the orb is the click and the safe-looking press is
   the wrong one.
+- v3.8 **orb timings and alignment back on, unconditionally.** Two things could switch orb alignment off behind your
+  back and neither said anything:
+  - **level memory.** A spot where a made-up delay kept dying was remembered as "skip", and that skip also returned
+    `0` from the orb stage - so orb presses at spots you had died at stopped being aligned at all. Memory now only
+    skips the generic delay search; a press that is an orb press is always aligned. The log says
+    `orb: memory says skip this spot, the orb press is aligned anyway (memory only skips made-up delays)`.
+  - **the v3.6 "ship orb reach" rule** (a safe ship press that missed an orb was handed to the orb search). It took
+    presses away from the normal ship rules and did not restore anything, so it is gone; ship is back to the v3.5.1
+    rule: a ship press that already survives the look-ahead is left exactly where it is.
+  Every level now starts with one line saying what the orb rules will do, so an off switch is never silent:
+  `orbs: align on, timing on, assume hit on, window 16t | an orb press is decided before any other rule`
+  (if it reads `OFF`, it also tells you which setting to turn back on).
 - v3.7 **moving objects, for real** (Sweater Weather and every level with hundreds of movers). "Predict moving objects"
   already moved objects during a prediction, but the guard ignored that: touching *any* object that had moved in the last
   120 ticks threw the whole prediction away, so a level full of movers vetoed almost every press - "almost never buffered

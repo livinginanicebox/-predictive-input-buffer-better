@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"version": "v3.7.0",
+	"version": "v3.8.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -160,7 +160,7 @@
 		"orb-align": {
 			"type": "bool",
 			"name": "Orb alignment",
-			"description": "If an airborne press misses the first orb ahead, hold it until that same orb can be activated. Fully safe timings are preferred, but an orb-activating timing can be used even if no safe path is predicted. A press already touching an orb passes through unchanged, unless 'Orb timing' is on and another tick inside that orb survives longer. Works for every mode except ship and wave. Needs 'Orb / pad / portal prediction'.",
+			"description": "Hold an early press back until the ghost is inside the orb instead of burning it before the orb. Runs before every other rule on a press, and level memory can never switch it off (a remembered 'skip' at a spot only skips made-up delays). The level-start log line says whether it is on: `orbs: align on, timing on, assume hit on, window 16t`.",
 			"default": true
 		},
 		"orb-align-ticks": {

@@ -1,4 +1,4 @@
-// Click Before Frames v3.7 (Geometry Dash 2.2091 / Geode v6: cube-style wave, wave auto-release,
+// Click Before Frames v3.8 (Geometry Dash 2.2091 / Geode v6: cube-style wave, wave auto-release,
 // orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
@@ -278,7 +278,6 @@ namespace {
         int autoAt1 = -1, autoAt2 = -1;      // v2.26: tick a delayed orb auto-click fires (-1 none, -2 done)
         bool orbWasTiming = false;   // v2.26: the last orb save re-timed a press that was already in the orb
         bool orbWasGround = false;   // v2.93: the last orb save moved a ground press (a jump) into an orb
-        bool orbWasShipPast = false; // v3.6: the last orb save held a safe ship press that flew past the orb
         int orbNowRet = 0;           // v2.87: ticks the click you actually made survived (for the log)
 
         bool tryBothOrbs = true;     // v2.4: if a run touches an orb and dies, retry with the other orb choice
@@ -2129,7 +2128,6 @@ namespace {
         buf.orbClick = false;  // the press being tested is the orb click
         buf.orbWasTiming = false;
         buf.orbWasGround = false;
-        buf.orbWasShipPast = false;
 
         // 1. Cheap probe: without pressing, does the ghost reach an orb soon?
         // v2.94: a press that already touches one orb may be aimed at the NEXT one (frame
@@ -2248,13 +2246,10 @@ namespace {
             // v2.94: a ship press that already survives is NEVER moved. Holding a feather back to
             // catch an orb would change the ship's line for those ticks - ship orb clicks are
             // aligned only when the press as made is not safe (then the orb is what saves it).
-            bool pressWasSafe = now >= horizon;
-            // v3.6: in ship, a press that already flies fine is left alone - unless it fires no orb
-            // while an orb is right here. Flying past the orb you meant to hit is the one ship case
-            // where the safe press is still the wrong press (Sweater Weather ship chokepoints), so
-            // that press is offered to the orb search below instead of being passed through.
-            buf.orbWasShipPast = shipAlign && pressWasSafe && !usesNearPress(0);
-            if (prediction_policy::leaveSafeInput(shipAlign, pressWasSafe) && !buf.orbWasShipPast) {
+            // v3.6 tried to reach for orbs from a safe ship press that missed them; it took
+            // presses away from the normal ship rules and did not help, so v3.8 is back to the
+            // v3.5.1 rule: a ship press that already survives is left exactly where it is.
+            if (prediction_policy::leaveSafeInput(shipAlign, now >= horizon) && !(buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2))) {
                 buf.orbClick = buf.assumeOrbs;
                 return 0;
             }
@@ -2423,11 +2418,6 @@ namespace {
                     // later death - the "clicks aren't even good" complaint. Cubes keep the
                     // old fully-safe rule (fullOnly already covers them), ship included.
                     if (!retimingOrb && !groundPress && now >= horizon && !fullOnly && ret < horizon) {
-                        continue;
-                    }
-                    // v3.6: a ship press that was already safe is only moved onto an orb that
-                    // clears the whole look-ahead - a working press never becomes a later death.
-                    if (shipAlign && pressWasSafe && ret < horizon) {
                         continue;
                     }
                     // v3.2: `ret` counts ticks from NOW, and a delayed run has delay+horizon ticks to
@@ -3869,12 +3859,18 @@ namespace {
             bool fullOnlyAlign = cubeOnly || anyRobot || anyShip;  // v2.84: robot gets cube's rule
             int orbLanded = 0;
             bool originalOrbUsed = false;
-            // Previously failed saves should not permanently block an airborne orb
-            // press: the player may still want that orb despite a predicted death.
-            int k = memorySaysSkip(sliceOf(p1)) && grounded
-                ? 0
-                : alignOrb(layer, p1, p2, dual, horizon, releaseAfter, memoryDelay(sliceOf(p1)), &orbLanded, fullOnlyAlign, !grounded, grounded,
-                      originalOrbUsed, anyShip);
+            // v3.8: level memory is never allowed to switch orb alignment off. A remembered
+            // "skip" here means a made-up delay kept dying at this spot, so the generic search
+            // skips it - but an orb press is your click on an orb, not a made-up delay, and
+            // memory learning to skip here (from the versions where clicks were re-timed by a
+            // macro) is exactly how orb timing and alignment silently stopped working at spots
+            // you had died at. Memory still skips the generic search below.
+            bool memSkip = memorySaysSkip(sliceOf(p1)) && grounded;
+            int k = alignOrb(layer, p1, p2, dual, horizon, releaseAfter, memoryDelay(sliceOf(p1)), &orbLanded, fullOnlyAlign, !grounded, grounded,
+                originalOrbUsed, anyShip);
+            if (memSkip && buf.explain) {
+                say("orb: memory says skip this spot, the orb press is aligned anyway (memory only skips made-up delays)");
+            }
             if (originalOrbUsed) {
                 buf.appliedInput = down;
                 return false;
@@ -3886,10 +3882,7 @@ namespace {
             }
             if (k > 0) {
                 ++buf.orbsHeld;  // v3.6: visible count of clicks held onto an orb
-                if (buf.orbWasShipPast) {
-                    say("ORB ship reach +{}t ({:g}f): your ship press flew past the orb, holding it clicks the orb -> {}t", k, k * TICK, orbLanded);
-                }
-                else if (buf.orbWasTiming) {
+                if (buf.orbWasTiming) {
                     say("ORB timing +{}t ({:g}f): your click {}t -> {}t{}", k, k * TICK, buf.orbNowRet, orbLanded,
                         orbLanded >= horizon ? std::string(" (clears the look-ahead)")
                                              : fmt::format(" (your click dies at {}t, this one lives longer but still dies later)", buf.orbNowRet));
@@ -5036,7 +5029,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v3.7 loaded (GD 2.2091). Orbs first, and moving objects are predicted where they will be - a mover can only veto a save it was not placed for. F3 x4 opens the menu");
+    say("v3.8 loaded (GD 2.2091). Orbs first: alignment and orb timing run before every other rule and level memory can no longer switch them off. F3 x4 opens the menu, F6 cycles the stage");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -5130,6 +5123,10 @@ class $modify(BufPlayLayer, PlayLayer) {
         logClock = 0;
         loadMemory(level);
         buf.orbsHeld = 0;  // v3.6: this level's count of clicks held onto an orb
+        // v3.8: say what the orb rules will do on this level, so an off switch is never silent.
+        say("orbs: align {}, timing {}, assume hit {}, window {}t{} | an orb press is decided before any other rule", buf.orbAlign ? "on" : "OFF",
+            buf.orbTiming ? "on" : "OFF", buf.assumeOrbs ? "on" : "off", buf.orbWindow,
+            buf.orbAlign && buf.orbTiming ? "" : " - turn \"Orb alignment\" and \"Orb timing\" on in the mod settings");
         if (statsKey != memoryKey) {
             statsKey = memoryKey;
             sessionStats = {};
