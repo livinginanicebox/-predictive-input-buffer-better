@@ -2215,14 +2215,16 @@ namespace {
             // v2.94: a ship press that already survives is NEVER moved. Holding a feather back to
             // catch an orb would change the ship's line for those ticks - ship orb clicks are
             // aligned only when the press as made is not safe (then the orb is what saves it).
-            // v3.6: was pressing now safe? (before the idle comparison below lowers `now`)
             bool pressWasSafe = now >= horizon;
-            if (prediction_policy::leaveSafeInput(shipAlign, pressWasSafe, usesNearPress(0))) {
+            // v3.6: in ship, a press that already flies fine is left alone - unless it fires no orb
+            // while an orb is right here. Flying past the orb you meant to hit is the one ship case
+            // where the safe press is still the wrong press (Sweater Weather ship chokepoints), so
+            // that press is offered to the orb search below instead of being passed through.
+            buf.orbWasShipPast = shipAlign && pressWasSafe && !usesNearPress(0);
+            if (prediction_policy::leaveSafeInput(shipAlign, pressWasSafe) && !buf.orbWasShipPast) {
                 buf.orbClick = buf.assumeOrbs;
                 return 0;
             }
-            bool shipPastOrb = shipAlign && pressWasSafe;  // v3.6: a safe ship press that fires no orb
-            buf.orbWasShipPast = shipPastOrb;
             // v2.87: "this press uses an orb" means it activates one right now - not that the
             // held player happens to pass through an orb many ticks later (that press is not an
             // orb click, and re-timing it was a waste of the budget). A press that activates an
@@ -2390,8 +2392,9 @@ namespace {
                     if (!retimingOrb && !groundPress && now >= horizon && !fullOnly && ret < horizon) {
                         continue;
                     }
-                    // v3.6: a safe ship press is only moved onto an orb that clears the look-ahead.
-                    if (shipAlign && !prediction_policy::shipPastOrb(pressWasSafe, ret, horizon)) {
+                    // v3.6: a ship press that was already safe is only moved onto an orb that
+                    // clears the whole look-ahead - a working press never becomes a later death.
+                    if (shipAlign && pressWasSafe && ret < horizon) {
                         continue;
                     }
                     // v3.2: `ret` counts ticks from NOW, and a delayed run has delay+horizon ticks to
@@ -3851,8 +3854,7 @@ namespace {
             if (k > 0) {
                 ++buf.orbsHeld;  // v3.6: visible count of clicks held onto an orb
                 if (buf.orbWasShipPast) {
-                    say("ORB ship reach +{}t ({:g}f): your ship press flew past the orb, holding it clicks the orb -> {}t{}", k, k * TICK,
-                        orbLanded, orbLanded >= horizon ? std::string{" (clears the look-ahead)"} : std::string{});
+                    say("ORB ship reach +{}t ({:g}f): your ship press flew past the orb, holding it clicks the orb -> {}t", k, k * TICK, orbLanded);
                 }
                 else if (buf.orbWasTiming) {
                     say("ORB timing +{}t ({:g}f): your click {}t -> {}t{}", k, k * TICK, buf.orbNowRet, orbLanded,

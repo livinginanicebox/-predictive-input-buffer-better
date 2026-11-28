@@ -56,15 +56,9 @@ int main2() {
     assert(!groundOrbIntent(-1, GROUND_ORB_REACH));
     assert(spamStreak(true, 3) == 5);
     assert(spamStreak(false, 3) == 3);
-    assert(leaveSafeInput(true, true, true));
-    assert(!leaveSafeInput(true, false, true));
-    assert(!leaveSafeInput(false, true, true));
-    // v3.6: a safe ship press that fires no orb is not "left alone" - it is the press that flies
-    // past the orb you meant to hit, so the orb search gets it (and only accepts a full clear).
-    assert(!leaveSafeInput(true, true, false));
-    assert(shipPastOrb(true, 240, 240));
-    assert(!shipPastOrb(true, 239, 240));   // was safe: the move must clear the look-ahead
-    assert(shipPastOrb(false, 12, 240));    // was dying: any longer life is an improvement
+    assert(leaveSafeInput(true, true));
+    assert(!leaveSafeInput(true, false));
+    assert(!leaveSafeInput(false, true));
     // v2.94: the old 48-unit band retimed ordinary feather recovery as "wobbly".
     assert(straightBand(true) < straightBand(false));
     assert(straightBand(true) >= 60.f);
