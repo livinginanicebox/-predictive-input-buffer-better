@@ -30,10 +30,10 @@ actually live, and the one that lives longest is what the game is then told to d
 
 Practice use only; do not use for verified or leaderboard runs. Auto-input features can act without an on-screen watermark.
 
-## Geometry Dash 2.2091 (Geode v6, v3.6)
+## Geometry Dash 2.2091 (Geode v6, v3.7)
 This build targets **Geometry Dash 2.2091** with **Geode 6.0.0 or newer**; it no longer loads on 2.2081. The 2.2091 port is a compatibility update, not a change of prediction rules - all v2.94 behaviour is the same.
 
-A ready-to-install binary is checked in at `package/basu.input-buffer.geode` (v3.6.0, built by the `build.yml` Windows job against Geode 6.0.0). Drop it into your Geode `mods` folder, or rebuild it yourself from source.
+A ready-to-install binary is checked in at `package/basu.input-buffer.geode` (v3.7.0, built by the `build.yml` Windows job against Geode 6.0.0). Drop it into your Geode `mods` folder, or rebuild it yourself from source.
 
 - 2.209 removed the replay path: `PlayLayer::init` is `(GJGameLevel*, bool dontCreateObjects)` now, so the level hook follows that signature.
 - Geode v6 dropped the `gd::` namespace (`gd::vector` is `std::vector`), and `Mod::getSaveDir()` returns an `asp::fs::Path`. Saved level memory, run-check recordings and `console-export.txt` still live in the same folder; the path is converted through its native form so Windows user names outside the ANSI codepage keep working.
@@ -207,6 +207,21 @@ The ghost copies the player's gravity and direction for both upright and upside-
   `ORB ship reach +Nt (Mf): your ship press flew past the orb, holding it clicks the orb -> Kt`.
   This is the Sweater Weather case: narrow ship corridors where the orb is the click and the safe-looking press is
   the wrong one.
+- v3.7 **moving objects, for real** (Sweater Weather and every level with hundreds of movers). "Predict moving objects"
+  already moved objects during a prediction, but the guard ignored that: touching *any* object that had moved in the last
+  120 ticks threw the whole prediction away, so a level full of movers vetoed almost every press - "almost never buffered
+  properly". Now a mover can only veto a save the prediction did **not** place, i.e. the collision was tested against the
+  object's real future position, so the save stands:
+  - objects are placed on **every** step of the prediction, including movers that only update every other step
+  - curved / circular paths are followed up to **1.2 rad a step** (69 degrees; was 0.5 rad, which sent fast orbit and saw
+    movers down a straight line that immediately left the curve)
+  - easing is followed until the object stops or reaches 3x its speed (was capped at 1000 steps of linear guesswork)
+  - movers that **bounce or turn around** between two steps are recognised (`mover_policy::oscillating`) and are never
+    extrapolated - they keep vetoing, because their next step is genuinely unpredictable
+  - the skip line now counts both sides: `skip +4t save: 1 moving object(s) not predicted, 6 were predicted`, and when
+    every mover in a save was placed: `mover: 6 moving object(s) in this save, all at their predicted spot - save kept`
+  - the F8 export shows `movers: watched 214 | predicted this step 12 | touched unpredicted 0 predicted 6`
+  `mover_policy.hpp` holds these rules as pure functions with their own test (`tests/mover_policy_test.cpp`).
 - v3.6 orb count: the log/`F8` export now says how many clicks this level were held onto an orb
   (`held onto an orb this level 17`), so orb buffering is a number you can watch instead of a feeling.
   Settings left: `orb-align`, `orb-align-ground`, `orb-align-ticks` (how far ahead an orb is looked for),

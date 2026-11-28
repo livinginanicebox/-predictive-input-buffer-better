@@ -1,4 +1,4 @@
-// Click Before Frames v3.6 (Geometry Dash 2.2091 / Geode v6: cube-style wave, wave auto-release,
+// Click Before Frames v3.7 (Geometry Dash 2.2091 / Geode v6: cube-style wave, wave auto-release,
 // orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
@@ -23,6 +23,7 @@
 #include "menu_shortcut.hpp"
 #include "bypass_policy.hpp"
 #include "survival_policy.hpp"
+#include "mover_policy.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCCircleWave.hpp>
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
@@ -285,7 +286,10 @@ namespace {
         bool touchedOrb = false;     // v2.4: the current run touched an orb
         bool skipPress = false;      // v2.4: run without pressing anything (auto-release hold check)
         bool avoidMovers = true;     // v2.4: don't buffer when the ghost's path has moving objects
-        bool sawMover = false;       // v2.4: a run this decision touched a moving object
+        bool sawMover = false;       // v2.4: a run touched a moving object the prediction did NOT place
+        int predictedNow = 0;        // v3.7: moving objects the last prediction placed (menu/export)
+        int moverHits = 0;           // v3.7: moving objects this run touched that were not predicted
+        int moverHitsPredicted = 0;  // v3.7: moving objects this run touched that WERE predicted
         bool trackMovers = false;    // v2.5.1: watch objects only in this run (not in every search run)
         bool autoRelease = false;    // v2.4: wave auto-release (practice mode only)
         int autoWindow = 6;          // v2.4: hold must die within this many ticks to auto-release
@@ -690,6 +694,8 @@ namespace {
         text += fmt::format("auto-release: wave {} robot {} dash {} normal runs {} window {} | movers: avoid {} predict {}\n",
             buf.autoRelease, buf.robotAutoRelease, buf.dashAutoRelease, buf.autoNormalRuns, buf.autoWindow, buf.avoidMovers,
             buf.predictMovers);
+        text += fmt::format("movers: watched {} | predicted this step {} | touched unpredicted {} predicted {}\n", watched.size(),
+            buf.predictedNow, buf.moverHits, buf.moverHitsPredicted);
         text += fmt::format("debug: drift check {} | path view {} | perf log {} | death log {} | ignore touching {}\n", buf.driftCheck,
             buf.showPath, buf.perfLog, buf.deathLog, buf.ignoreTouching);
         text += fmt::format("explain inputs {} | low latency {} | cbf sync {}{}\n", buf.explain, buf.lowLatency, buf.cbfSync,
@@ -1098,25 +1104,39 @@ namespace {
     // v2.4 moving-object guard: objects the ghost collided with are watched every tick,
     // and any that moved recently make the decision "don't buffer" (the ghost sees the
     // level frozen at the click, so it tests them in the wrong place).
+    // v3.7: the objects the current prediction has actually moved to where they will be on this
+    // step. A collision with one of those was tested against the right position, so it is not a
+    // reason to throw the prediction away - which is what made "predict moving objects" useless
+    // on levels with hundreds of them: every touched mover vetoed the save anyway.
+    std::unordered_set<GameObject*> placedMovers;
+
     void watchObject(GameObject* object) {
         auto [it, added] = watched.try_emplace(object, Watched { object->m_positionX, object->m_positionY, -MOVER_TICKS });
         if (added) {
             it->second.rot = object->getRotation();
         }
         if (!added && tickCount - it->second.movedTick < st(MOVER_TICKS)) {
-            buf.sawMover = true;
+            if (mover_policy::veto(true, placedMovers.contains(object))) {
+                buf.sawMover = true;
+                ++buf.moverHits;
+            }
+            else {
+                ++buf.moverHitsPredicted;
+            }
         }
     }
 
     // v2.41: objects that moved on the last step, so predictions don't have to search the
     // whole watch list for them.
     std::vector<GameObject*> movingNow;
+    std::vector<GameObject*> movingRecent;  // v3.7: moved within the last two steps
 
     void updateWatched() {
         if (watched.size() > WATCH_LIMIT) {
             watched.clear();
         }
         movingNow.clear();
+        movingRecent.clear();
         // v2.41: objects far from you (passed long ago, or far ahead) are dropped instead of
         // being checked every step; predictions never reach further than ~300 units.
         double px = 0.0;
@@ -1148,8 +1168,15 @@ namespace {
                 w.movedTick = tickCount;
                 movingNow.push_back(object);
             }
-            else if (tickCount - w.movedTick > 1) {
+            else if (tickCount - w.movedTick > 2) {
+                // v3.7: two steps, not one - a mover that updates every other step keeps its last
+                // velocity for one step so it can still be placed (age 2 is the prediction window).
                 w.vx = w.vy = w.pvx = w.pvy = w.vrot = 0.0;  // stopped
+            }
+            // v3.7: a mover that updates every other step (half-rate triggers, pulses) is still
+            // worth predicting - two steps of age is the window now, not one.
+            if (tickCount - w.movedTick <= 2 && (w.vx != 0.0 || w.vy != 0.0 || w.vrot != 0.0)) {
+                movingRecent.push_back(object);
             }
             ++it;
         }
@@ -1174,33 +1201,36 @@ namespace {
 
     void collectMovers() {
         movers.clear();
+        placedMovers.clear();
         if (!buf.predictMovers) {
             return;
         }
-        for (auto* object : movingNow) {
+        for (auto* object : movingRecent) {
             auto it = watched.find(object);
             if (it == watched.end()) {
                 continue;
             }
             auto const& w = it->second;
-            if ((w.vx != 0.0 || w.vy != 0.0 || w.vrot != 0.0) && tickCount - w.movedTick <= 1) {
+            if ((w.vx != 0.0 || w.vy != 0.0 || w.vrot != 0.0) && tickCount - w.movedTick <= 2) {
                 Mover m { object, object->m_positionX, object->m_positionY, w.vx, w.vy };
                 double speed = std::hypot(w.vx, w.vy);
                 double prev = std::hypot(w.pvx, w.pvy);
+                // v3.7: a mover that turned around between the last two steps (a bouncing or
+                // oscillating trigger) is not where any extrapolation says it is - leave it in
+                // place, so a collision with it still vetoes the prediction.
+                if (mover_policy::oscillating(w.vx, w.vy, w.pvx, w.pvy)) {
+                    continue;
+                }
                 if (speed > 1e-6 && prev > 1e-6) {
                     double turn = std::remainder(std::atan2(w.vy, w.vx) - std::atan2(w.pvy, w.pvx), 6.283185307179586);
-                    double ratio = speed / prev;
-                    // a steady turn at a steady speed; anything wilder stays a straight line
-                    if (std::abs(turn) > 1e-4 && std::abs(turn) < 0.5 && ratio > 0.8 && ratio < 1.25) {
-                        m.turn = turn;
+                    if (mover_policy::steadyTurn(turn, speed, prev)) {
+                        m.turn = turn;  // v3.7: up to 1.2 rad a step, was 0.5
                     }
-                    // v2.75: straight, but faster or slower than the step before: eased movement
-                    else if (std::abs(turn) <= 1e-4 && std::abs(ratio - 1.0) > 1e-3 && ratio > 0.5 && ratio < 2.0) {
+                    else if (mover_policy::easing(turn, speed, prev)) {
                         m.ax = w.vx - w.pvx;
                         m.ay = w.vy - w.pvy;
                         double along = (m.ax * w.vx + m.ay * w.vy) / speed;  // + speeding up, - slowing down
-                        double steps = along < 0.0 ? speed / -along : 2.0 * speed / along;
-                        m.accelSteps = static_cast<int>(std::min(steps, 1000.0));
+                        m.accelSteps = mover_policy::easingSteps(speed, along);
                     }
                 }
                 m.rotX = object->getRotationX();
@@ -1209,10 +1239,12 @@ namespace {
                 movers.push_back(m);
             }
         }
+        buf.predictedNow = static_cast<int>(movers.size());  // v3.7: shown in the F8 export
     }
 
     void placeMovers(int steps) {
         for (auto const& m : movers) {
+            placedMovers.insert(m.object);  // v3.7: this collision test sees the predicted spot
             double x = m.x + m.vx * steps;
             double y = m.y + m.vy * steps;
             if (m.accelSteps > 0 && steps > 0) {
@@ -1881,6 +1913,7 @@ namespace {
         if (!movers.empty()) {
             placeMovers(0);  // back exactly where they were
             movers.clear();
+            placedMovers.clear();  // v3.7: outside the simulation nothing is "predicted"
         }
         ++buf.simRuns;
         buf.simTicks += tick + 1;
@@ -3888,6 +3921,8 @@ namespace {
         }
 
         buf.sawMover = false;
+        buf.moverHits = 0;
+        buf.moverHitsPredicted = 0;
         buf.trackMovers = buf.avoidMovers || buf.predictMovers;
         SimEnd end;
         bool cubeStyleWave = anyWave && !buf.waveV46;
@@ -4261,12 +4296,18 @@ namespace {
         if (buf.avoidMovers) {
             // One extra run of the chosen delay with the moving-object watch on. (Watching
             // in every search run made cube searches hit the time budget.)
+            buf.sawMover = false;
+            buf.moverHits = 0;
+            buf.moverHitsPredicted = 0;
             buf.trackMovers = true;
             simulateOrbs(layer, p1, p2, dual, saved, down, horizon, releaseAfter, horizon, &end);
             buf.trackMovers = false;
         }
+        if (buf.avoidMovers && !buf.sawMover && buf.moverHitsPredicted > 0 && buf.explain) {
+            say("mover: {} moving object(s) in this save, all at their predicted spot - save kept", buf.moverHitsPredicted);
+        }
         if (buf.avoidMovers && buf.sawMover) {
-            say("skip +{}t save: moving objects ahead", saved);
+            say("skip +{}t save: {} moving object(s) not predicted, {} were predicted", saved, buf.moverHits, buf.moverHitsPredicted);
             decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
             buf.appliedInput = down;
             return false;
@@ -4995,7 +5036,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v3.6 loaded (GD 2.2091). Orbs are decided first: a press near an orb is held onto the orb. F3 x4 opens the menu, F6 cycles the stage");
+    say("v3.7 loaded (GD 2.2091). Orbs first, and moving objects are predicted where they will be - a mover can only veto a save it was not placed for. F3 x4 opens the menu");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
