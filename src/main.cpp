@@ -1,4 +1,4 @@
-// Click Before Frames v3.5.1 (Geometry Dash 2.2091 / Geode v6: cube-style wave, wave auto-release,
+// Click Before Frames v3.6 (Geometry Dash 2.2091 / Geode v6: cube-style wave, wave auto-release,
 // orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
@@ -23,7 +23,6 @@
 #include "menu_shortcut.hpp"
 #include "bypass_policy.hpp"
 #include "survival_policy.hpp"
-#include "macro_policy.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCCircleWave.hpp>
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
@@ -210,7 +209,7 @@ namespace {
         bool perfMode = false;   // v2.71: performance mode
         double userBudget = 6.0; // v2.75: the budget from the settings (budgetMs is this click's)
         bool autoBudget = true;  // v2.75: budget follows the frame rate
-        int keys[6] = { 0, 0, 0, 0, 0, 0 };  // stage, export, console, path, forget, macro
+        int keys[5] = { 0, 0, 0, 0, 0 };  // stage, export, console, path, forget
         std::unordered_set<GameObject*> simDisabled;  // v2.75: objects a toggle orb switched off in this prediction
         std::deque<std::string> logLines;
 
@@ -278,6 +277,7 @@ namespace {
         int autoAt1 = -1, autoAt2 = -1;      // v2.26: tick a delayed orb auto-click fires (-1 none, -2 done)
         bool orbWasTiming = false;   // v2.26: the last orb save re-timed a press that was already in the orb
         bool orbWasGround = false;   // v2.93: the last orb save moved a ground press (a jump) into an orb
+        bool orbWasShipPast = false; // v3.6: the last orb save held a safe ship press that flew past the orb
         int orbNowRet = 0;           // v2.87: ticks the click you actually made survived (for the log)
 
         bool tryBothOrbs = true;     // v2.4: if a run touches an orb and dies, retry with the other orb choice
@@ -290,12 +290,7 @@ namespace {
         bool autoRelease = false;    // v2.4: wave auto-release (practice mode only)
         int autoWindow = 6;          // v2.4: hold must die within this many ticks to auto-release
         bool autoReleased = false;   // v2.4: we released for you; your real release is swallowed
-        // v3.4 macro timing: timings uploaded from a macro of this level
-        bool macroTiming = true;     // use the macro's clicks instead of guessing (no macro = no effect)
-        int macroWindow = 24;        // how far off your click may be and still be moved onto the macro's tick
-        int macroFps = 240;          // the macro file's tick rate (60 fps macros are converted)
-        std::vector<macro_policy::Click> macroClicks;
-        std::string macroStatus = "not read";  // shown in the menu / status log
+        int orbsHeld = 0;            // v3.6: clicks this level that were held onto an orb (menu/log)
         bool autoReleaseToldNormal = false;  // v3.0: said why auto-release is silent in a normal run
         bool autoReleaseToldWeak = false;    // v3.0: said why letting go was not worth doing for you
         int spamGap = 16;            // v2.5.2: inputs closer than this (ticks) count toward wave spam
@@ -513,97 +508,6 @@ namespace {
         buf.panelDirty = buf.panelOpen;
     }
 
-    // v3.4 macro timing: a replay in the mod's save folder, re-read on every level entry and
-    // with F7. .gdr2 / .gdr replays are read directly; a plain "tick,down" text file still works.
-    std::filesystem::path macroFilePath() {
-        auto dir = saveDirPath();
-        std::error_code ec;
-        for (char const* name : { "macro.gdr2", "macro.gdr", "macro.txt" }) {
-            if (std::filesystem::exists(dir / name, ec)) {
-                return dir / name;
-            }
-        }
-        // no macro.* - take the first replay in the folder, so a dropped file just works
-        std::vector<std::filesystem::path> found;
-        for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != std::filesystem::directory_iterator(); ++it) {
-            std::string ext = it->path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (ext == ".gdr2" || ext == ".gdr") {
-                found.push_back(it->path());
-            }
-        }
-        std::sort(found.begin(), found.end());
-        return found.empty() ? dir / "macro.gdr2" : found.front();
-    }
-
-    // Reads the macro and turns it into a list of clicks. With no macro file nothing changes:
-    // an empty list means the timings are predicted exactly as before.
-    void loadMacro(bool announce) {
-        auto path = macroFilePath();
-        std::ifstream file(path, std::ios::binary);
-        if (!file) {
-            buf.macroClicks.clear();
-            buf.macroStatus = "no macro file";
-            if (announce) {
-                say("macro: no macro file - put a .gdr2 replay (or macro.txt) in {}", saveDirPath().string());
-            }
-            return;
-        }
-        std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        std::string name = path.filename().string();
-        if (macro_policy::looksLikeGdr2(bytes)) {
-            auto replay = macro_policy::parseGdr2(bytes);
-            if (!replay.ok) {
-                buf.macroClicks.clear();
-                buf.macroStatus = fmt::format("{}: {}", name, replay.error);
-                say("macro: {} could not be read ({})", name, replay.error);
-                return;
-            }
-            buf.macroClicks = std::move(replay.clicks);
-            buf.macroFps = replay.framerate;
-            // v3.5.1: say exactly how much of the file was read, so a short read is never silent.
-            std::string inputs = replay.skippedInputs
-                ? fmt::format("{} inputs: {} jump, {} left/right", replay.readInputs, buf.macroClicks.size(), replay.skippedInputs)
-                : fmt::format("{} inputs", replay.readInputs);
-            if (replay.declaredInputs != replay.readInputs) {
-                inputs += fmt::format(" (header said {})", replay.declaredInputs);
-            }
-            if (!replay.consumedAll) {
-                inputs += " - stopped at an unreadable stretch";
-            }
-            buf.macroStatus = fmt::format("{} GDR2 v{}, {} fps, {}, last {:.1f}s{}", name, replay.version, replay.framerate, inputs,
-                buf.macroClicks.empty() ? 0.f : buf.macroClicks.back().tick * TICK,
-                replay.levelName.empty() ? std::string() : fmt::format(", level \"{}\"", replay.levelName));
-            say("macro: {} clicks from {} (GDR2 v{}, {} fps, {}{}{})", buf.macroClicks.size(), name, replay.version, replay.framerate, inputs,
-                replay.levelName.empty() ? "" : fmt::format(", level \"{}\"", replay.levelName),
-                replay.botName.empty() ? "" : fmt::format(" via {}", replay.botName));
-            return;
-        }
-        // plain text: tick,down per line (+ optional player column)
-        std::string text(bytes.begin(), bytes.end());
-        int lines = 0;
-        int fps = std::clamp(buf.macroFps, 30, 1000);
-        buf.macroClicks = macro_policy::parse(text, fps, &lines);
-        if (buf.macroClicks.empty()) {
-            buf.macroStatus = fmt::format("{}: no usable clicks", name);
-            if (announce || buf.explain) {
-                say("macro: no usable clicks in {} - use a .gdr2 replay, or one tick,down per line ({} fps, e.g. 1234,1)", name, fps);
-            }
-            return;
-        }
-        buf.macroStatus = fmt::format("{} text, {} fps, {} clicks, last {:.1f}s", name, fps, buf.macroClicks.size(),
-            buf.macroClicks.back().tick * TICK);
-        say("macro: {} clicks loaded from {} ({} fps -> 240 ticks/s, first t{}, last t{}){}", buf.macroClicks.size(), name, fps,
-            buf.macroClicks.front().tick, buf.macroClicks.back().tick, announce ? "" : " - F7 reloads it");
-    }
-
-    // Level time in the game's own 240 ticks/s, which is what a macro's times are relative to.
-    int levelTick(PlayLayer* layer) {
-        double time = layer ? layer->m_gameState.m_levelTime : 0.0;
-        int ticks = static_cast<int>(std::llround(time * 240.0));
-        return ticks > 0 ? ticks : 0;
-    }
-
     bool isGhost(PlayerObject* p) {
         return p && (p == buf.ghost1 || p == buf.ghost2);
     }
@@ -647,8 +551,8 @@ namespace {
         buf.budgetMs = mod->getSettingValue<double>("sim-budget-ms");
         buf.autoBudget = mod->getSettingValue<bool>("auto-budget");
         // v2.75 rebindable keys
-        char const* keyNames[] = { "key-stage", "key-export", "key-console", "key-path", "key-forget", "key-macro" };
-        for (int i = 0; i < 6; ++i) {
+        char const* keyNames[] = { "key-stage", "key-export", "key-console", "key-path", "key-forget" };
+        for (int i = 0; i < 5; ++i) {
             buf.keys[i] = parseKey(mod->getSettingValue<std::string>(keyNames[i]));
         }
         buf.practiceOnly = mod->getSettingValue<bool>("practice-only");
@@ -659,10 +563,6 @@ namespace {
         buf.orbClick = buf.assumeOrbs;
         buf.tryBothOrbs = mod->getSettingValue<bool>("orb-try-both");
         buf.avoidMovers = mod->getSettingValue<bool>("avoid-moving-objects");
-        // v3.4 macro timing
-        buf.macroTiming = mod->getSettingValue<bool>("macro-timing");
-        buf.macroWindow = static_cast<int>(mod->getSettingValue<int64_t>("macro-window"));
-        buf.macroFps = static_cast<int>(mod->getSettingValue<int64_t>("macro-fps"));
         buf.autoRelease = mod->getSettingValue<bool>("wave-auto-release");
         buf.autoWindow = static_cast<int>(mod->getSettingValue<int64_t>("auto-release-window"));
         buf.driftCheck = mod->getSettingValue<bool>("drift-check");
@@ -782,8 +682,9 @@ namespace {
         text += fmt::format("{} | physics ~{:.0f} steps/s\n", stageText(), 60.f / dt);
         text += fmt::format("budget {:g} ms | smart {} | full state {} | robust {} | late crash {} | practice only {}\n", buf.budgetMs,
             buf.smart, buf.fullState, buf.robustSaves, buf.lateCrash, buf.practiceOnly);
-        text += fmt::format("orbs: align {} (ground {}, {}t) timing {} assume {} both {} | memory {} ({} spots)\n", buf.orbAlign,
-            buf.orbAlignGround, buf.orbWindow, buf.orbTiming, buf.assumeOrbs, buf.tryBothOrbs, buf.learn, memorySpots());
+        text += fmt::format("orbs: align {} (ground {}, {}t) timing {} assume {} both {} | held onto an orb this level {} | memory {} ({} spots)\n",
+            buf.orbAlign, buf.orbAlignGround, buf.orbWindow, buf.orbTiming, buf.assumeOrbs, buf.tryBothOrbs, buf.orbsHeld, buf.learn,
+            memorySpots());
         text += fmt::format("wave: v4.6 {} margin {} horizon {} spam gap {} | robot smart {} | spider smart {} | ship {} (same max delay as every mode)\n",
             buf.waveV46, buf.waveMargin, buf.waveHorizon, buf.spamGap, buf.robotSmart, buf.spiderSmart, buf.shipBuffer);
         text += fmt::format("auto-release: wave {} robot {} dash {} normal runs {} window {} | movers: avoid {} predict {}\n",
@@ -791,7 +692,6 @@ namespace {
             buf.predictMovers);
         text += fmt::format("debug: drift check {} | path view {} | perf log {} | death log {} | ignore touching {}\n", buf.driftCheck,
             buf.showPath, buf.perfLog, buf.deathLog, buf.ignoreTouching);
-        text += fmt::format("macro: timing {} (window {}t) | {}\n", buf.macroTiming, buf.macroWindow, buf.macroStatus);
         text += fmt::format("explain inputs {} | low latency {} | cbf sync {}{}\n", buf.explain, buf.lowLatency, buf.cbfSync,
             Loader::get()->isModLoaded("syzzi.click_between_frames") ? " (CBF loaded)" : "");
         // v2.39: CBF Extrapolate only changes what's drawn (a hidden player run ahead to "now"),
@@ -2196,6 +2096,7 @@ namespace {
         buf.orbClick = false;  // the press being tested is the orb click
         buf.orbWasTiming = false;
         buf.orbWasGround = false;
+        buf.orbWasShipPast = false;
 
         // 1. Cheap probe: without pressing, does the ghost reach an orb soon?
         // v2.94: a press that already touches one orb may be aimed at the NEXT one (frame
@@ -2314,10 +2215,14 @@ namespace {
             // v2.94: a ship press that already survives is NEVER moved. Holding a feather back to
             // catch an orb would change the ship's line for those ticks - ship orb clicks are
             // aligned only when the press as made is not safe (then the orb is what saves it).
-            if (prediction_policy::leaveSafeInput(shipAlign, now >= horizon) && !(buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2))) {
+            // v3.6: was pressing now safe? (before the idle comparison below lowers `now`)
+            bool pressWasSafe = now >= horizon;
+            if (prediction_policy::leaveSafeInput(shipAlign, pressWasSafe, usesNearPress(0))) {
                 buf.orbClick = buf.assumeOrbs;
                 return 0;
             }
+            bool shipPastOrb = shipAlign && pressWasSafe;  // v3.6: a safe ship press that fires no orb
+            buf.orbWasShipPast = shipPastOrb;
             // v2.87: "this press uses an orb" means it activates one right now - not that the
             // held player happens to pass through an orb many ticks later (that press is not an
             // orb click, and re-timing it was a waste of the budget). A press that activates an
@@ -2483,6 +2388,10 @@ namespace {
                     // later death - the "clicks aren't even good" complaint. Cubes keep the
                     // old fully-safe rule (fullOnly already covers them), ship included.
                     if (!retimingOrb && !groundPress && now >= horizon && !fullOnly && ret < horizon) {
+                        continue;
+                    }
+                    // v3.6: a safe ship press is only moved onto an orb that clears the look-ahead.
+                    if (shipAlign && !prediction_policy::shipPastOrb(pressWasSafe, ret, horizon)) {
                         continue;
                     }
                     // v3.2: `ret` counts ticks from NOW, and a delayed run has delay+horizon ticks to
@@ -3905,35 +3814,6 @@ namespace {
             releaseAfter = anyRobot ? robotHold.pick(st(20), 50) : holdEstimate();
         }
 
-        // v3.4 macro timing. A prediction can only guess where a click belongs; a macro of the
-        // level knows. When the macro has a click of the same direction within the window, your
-        // click is delivered exactly on the macro's tick instead of being searched for.
-        if (buf.macroTiming && !buf.macroClicks.empty() && buf.queue.empty() && levelTick(layer) > 0) {
-            int cur = levelTick(layer);
-            int window = st(std::clamp(buf.macroWindow, 1, 240));
-            int target = macro_policy::nearest(buf.macroClicks, cur, down, isPlayer1, window);
-            if (target != INT_MIN) {
-                int k = target - cur;
-                if (k > 0 && k <= maxDelay) {
-                    say("MACRO +{}t ({:g}f): your {} is {}t early, the macro {}s at t{}", k, k * TICK, down ? "click" : "release", k,
-                        down ? "click" : "release", target);
-                    decided(layer, p1, p2, dual, k, down, horizon, releaseAfter);
-                    buf.shift = k;
-                    queueInput(k - early, down);
-                    return true;
-                }
-                if (k == 0) {
-                    if (buf.explain) {
-                        say("macro: on the macro's tick (t{})", target);
-                    }
-                }
-                else if (buf.explain) {
-                    say("macro: your {} is {}t late for this spot (the macro {}s at t{}) - applied now", down ? "click" : "release", -k,
-                        down ? "click" : "release", target);
-                }
-            }
-        }
-
         // On the ground a press is a jump. v2.93: if that jump is a death, the press is moved into
         // an orb ahead instead (alignOrb decides); "also from the ground" forces it even when the
         // jump is fine.
@@ -3969,7 +3849,12 @@ namespace {
                 return false;
             }
             if (k > 0) {
-                if (buf.orbWasTiming) {
+                ++buf.orbsHeld;  // v3.6: visible count of clicks held onto an orb
+                if (buf.orbWasShipPast) {
+                    say("ORB ship reach +{}t ({:g}f): your ship press flew past the orb, holding it clicks the orb -> {}t{}", k, k * TICK,
+                        orbLanded, orbLanded >= horizon ? std::string{" (clears the look-ahead)"} : std::string{});
+                }
+                else if (buf.orbWasTiming) {
                     say("ORB timing +{}t ({:g}f): your click {}t -> {}t{}", k, k * TICK, buf.orbNowRet, orbLanded,
                         orbLanded >= horizon ? std::string(" (clears the look-ahead)")
                                              : fmt::format(" (your click dies at {}t, this one lives longer but still dies later)", buf.orbNowRet));
@@ -5064,8 +4949,6 @@ class $modify(BufEndLevelLayer, EndLevelLayer) {
 
 $on_mod(Loaded) {
     buf.console = Mod::get()->getSettingValue<bool>("debug-console");
-    buf.macroTiming = Mod::get()->getSettingValue<bool>("macro-timing");
-    loadMacro(true);
     // v2.85: the path view never turns itself on when the game starts. It is a per-session
     // debug view now: F10 (or the menu switch) turns it on, and a fresh GD starts with it off.
     buf.showPath = false;
@@ -5110,7 +4993,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v3.5.1 loaded (GD 2.2091). F3 x4 opens the menu, F6 cycles the stage, F10 shows the path");
+    say("v3.6 loaded (GD 2.2091). Orbs are decided first: a press near an orb is held onto the orb. F3 x4 opens the menu, F6 cycles the stage");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -5203,7 +5086,7 @@ class $modify(BufPlayLayer, PlayLayer) {
         exportLines.clear();
         logClock = 0;
         loadMemory(level);
-        loadMacro(false);  // v3.4: every level entry picks up a new macro.txt
+        buf.orbsHeld = 0;  // v3.6: this level's count of clicks held onto an orb
         if (statsKey != memoryKey) {
             statsKey = memoryKey;
             sessionStats = {};
@@ -5290,7 +5173,7 @@ class $modify(BufPlayLayer, PlayLayer) {
             buf.panelLines.push_back(line);
         }
 
-        auto* hint = CCLabelBMFont::create("F6 stage  F3 x4 menu  F7 macro  F8 copy log  F9 console  F10 path  F11 forget", "chatFont.fnt");
+        auto* hint = CCLabelBMFont::create("F6 stage  F3 x4 menu  F8 copy log  F9 console  F10 path  F11 forget", "chatFont.fnt");
         hint->setScale(0.45f);
         hint->setColor({ 160, 190, 255 });
         hint->setAnchorPoint({ 0.5f, 0.5f });
@@ -5712,9 +5595,6 @@ class $modify(BufKeyboard, CCKeyboardDispatcher) {
                 memoryDirty = true;
                 saveMemory();
                 say("memory for this level cleared");
-            }
-            else if (is(5)) {
-                loadMacro(true);
             }
             else if (is(3)) {
                 buf.showPath = !buf.showPath;

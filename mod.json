@@ -3,11 +3,11 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"version": "v3.5.1",
+	"version": "v3.6.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
-	"description": "Trajectory-based input buffer: delays early clicks/releases by any number of frames (no cap, same max delay in every gamemode), with orb, pad and portal-aware prediction. github.com/raresdalas1009/-predictive-input-buffer",
+	"description": "Trajectory-based input buffer: delays early clicks/releases by any number of frames (no cap, same max delay in every gamemode), with orb, pad and portal-aware prediction. Orbs come first: every press near an orb is held onto the orb itself, and no other feature can answer before that. github.com/raresdalas1009/-predictive-input-buffer",
 	"settings": {
 		"survival-pick": {
 			"type": "bool",
@@ -408,34 +408,6 @@
 			"name": "Key: forget this level",
 			"description": "F1-F12, a letter (A-Z) or a number (0-9). Empty or None = no key.",
 			"default": "F11"
-		},
-		"macro-timing": {
-			"type": "bool",
-			"name": "Macro timing",
-			"description": "Use a macro of the level you are playing as the timing, instead of only predicting it. Drop the replay in the mod's save folder (Settings > mods > Open save folder) - .gdr2 files (GDShare / Echo / EclipseBot) are read directly, and macro.gdr2 / macro.gdr / macro.txt are preferred if they exist; otherwise the first .gdr2 in the folder is used. A plain text macro still works: one `tick,down` per line (for example `1234,1` presses and `1240,0` lets go; a third column 2 = player 2). Replay frames are converted from the file's own framerate. When your click is within 'Macro timing: window' ticks of one of the macro's clicks, it is delivered exactly on the macro's tick - that is the one thing a prediction cannot know and a macro can. No macro file = no effect.",
-			"default": true
-		},
-		"macro-window": {
-			"type": "int",
-			"name": "Macro timing: window (ticks)",
-			"description": "How far off your click may be from a macro click and still be moved onto it. 24 ticks = 6 frames. Bigger = more forgiving, but two macro clicks closer together than this are hard to tell apart.",
-			"default": 24,
-			"min": 1,
-			"max": 240
-		},
-		"macro-fps": {
-			"type": "int",
-			"name": "Macro fps (ticks per second)",
-			"description": "How many times per second the macro file counts time. 240 = the game's own ticks (default). Use 60 if the file stores 60 fps frames - it is converted automatically.",
-			"default": 240,
-			"min": 30,
-			"max": 1000
-		},
-		"key-macro": {
-			"type": "string",
-			"name": "Key: reload macro",
-			"description": "Reloads <save folder>/macro.txt and says how many clicks it found. F1-F12, a letter (A-Z) or a number (0-9). Empty or None = no key.",
-			"default": "F7"
 		}
 	},
 	"resources": {

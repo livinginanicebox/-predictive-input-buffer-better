@@ -68,8 +68,18 @@ namespace prediction_policy {
     // v2.94: a ship input that already survives the whole look-ahead is left exactly where it
     // is. The half-tick "safe only at the exact spot" re-search is a cube / orb rule; applying
     // it to ship retimed straight-fly feathers that were fine and pushed the ship off its line.
-    constexpr bool leaveSafeInput(bool ship, bool survivesLookahead) {
-        return ship && survivesLookahead;
+    // v3.6: unless it fires nothing while an orb is right there - flying past the orb you meant
+    // to hit is the one ship case where the safe press is still the wrong press (Sweater Weather
+    // style chokepoint orbs). Such a press only moves for an orb timing that clears the whole
+    // look-ahead, see shipPastOrb().
+    constexpr bool leaveSafeInput(bool ship, bool survivesLookahead, bool firesOrb) {
+        return ship && survivesLookahead && firesOrb;
+    }
+
+    // v3.6: moving a press that was already safe onto an orb has to be a real save, so it must
+    // clear the look-ahead. A pure death-later improvement is only for presses that were dying.
+    constexpr bool shipPastOrb(bool pressWasSafe, int ret, int horizon) {
+        return !pressWasSafe || ret >= horizon;
     }
 
     // v2.94: straight-fly tolerance. A recovered ship run that stays inside this vertical band

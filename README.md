@@ -30,10 +30,10 @@ actually live, and the one that lives longest is what the game is then told to d
 
 Practice use only; do not use for verified or leaderboard runs. Auto-input features can act without an on-screen watermark.
 
-## Geometry Dash 2.2091 (Geode v6, v3.5.1)
+## Geometry Dash 2.2091 (Geode v6, v3.6)
 This build targets **Geometry Dash 2.2091** with **Geode 6.0.0 or newer**; it no longer loads on 2.2081. The 2.2091 port is a compatibility update, not a change of prediction rules - all v2.94 behaviour is the same.
 
-A ready-to-install binary is checked in at `package/basu.input-buffer.geode` (v3.5.1, built by the `build.yml` Windows job against Geode 6.0.0). Drop it into your Geode `mods` folder, or rebuild it yourself from source.
+A ready-to-install binary is checked in at `package/basu.input-buffer.geode` (v3.6.0, built by the `build.yml` Windows job against Geode 6.0.0). Drop it into your Geode `mods` folder, or rebuild it yourself from source.
 
 - 2.209 removed the replay path: `PlayLayer::init` is `(GJGameLevel*, bool dontCreateObjects)` now, so the level hook follows that signature.
 - Geode v6 dropped the `gd::` namespace (`gd::vector` is `std::vector`), and `Mod::getSaveDir()` returns an `asp::fs::Path`. Saved level memory, run-check recordings and `console-export.txt` still live in the same folder; the path is converted through its native form so Windows user names outside the ANSI codepage keep working.
@@ -194,28 +194,17 @@ The ghost copies the player's gravity and direction for both upright and upside-
   click that was fine read as a death, got re-timed, and landed late (`the orb clicks too late and i die`).
   Hold and tap are now both tried for your click and for every candidate tick, so a click that survives as a
   tap is left exactly where you made it.
-- v3.4 macro timing: upload a macro of the level and the mod uses its timings instead of guessing them.
-  Put the file at `<mod save folder>/macro.txt` (Settings > mods > Open save folder) and press F7 in a level
-  (it is also re-read on every level entry). One click per line, `tick,down` - `1234,1` presses, `1240,0` lets
-  go, an optional third column `2` means player 2. Times are read at `macro-fps` (default 240 = the game's own
-  ticks; set 60 for 60 fps macros, they are converted). Lines starting with `#` or `//` and blank lines are
-  ignored, and `tick,x,y,down` dumps work too because the first 0/1 column after the time is read as the button.
-  When your click is within `macro-window` ticks (default 24 = 6 frames) of a macro click, it is delivered
-  exactly on the macro's tick and the log says `MACRO +Nt: your click is Nt early, the macro clicks at tX`.
-  A click that is already late cannot be moved back; it is applied immediately and the log says how late it was.
-  No macro.txt = the mod behaves exactly as before.
-- v3.5: the macro timing reads real replay files. Put a `.gdr2` (GDShare / Echo / EclipseBot) in the mod's save
-  folder and it is parsed directly - inputs, player 2, platformer buttons, the replay's own framerate and the level
-  name all come out of the file, so nothing has to be converted to text. `macro.gdr2`, `macro.gdr` and `macro.txt`
-  are preferred if present; otherwise the first `.gdr2` in the folder is used, so dropping a file in just works.
-  A plain `tick,down` text macro still loads. The log says what was read: `macro: 1615 clicks from Grief.gdr2
-  (GDR2 v2, 240 fps, 1631 inputs, level "GRIEF doggie newest", via EclipseBot)`. Older GDR2 v1 (bit-packed) files
-  are read too.
-- v3.5.1 (fixes "only 2 clicks out of 282"): the input list is now read **to the end of the file**, the way the
-  reference reader does, instead of stopping at the count written in the file's header. The header counts are only
-  used to find where the player-2 list starts, and they are ignored when they contradict the file, so a bad header
-  can never shorten the macro or turn your clicks into player-2 clicks. The load line always states what was read:
-  `macro: 282 clicks from level.gdr2 (GDR2 v2, 240 fps, 282 inputs, ...)`, or `282 inputs: 2 jump, 280 left/right`
-  for a platformer replay, plus `(header said N)` and `stopped at an unreadable stretch` when the file disagrees
-  with itself. If the number in the log is smaller than what your file holds, the log says exactly why instead of
-  loading two clicks and going quiet.
+- v3.6 (this version): **the macro feature is gone.** Reading a replay to re-time your clicks answered before
+  the orb rules did, so with a replay in the save folder a press that should have been held onto an orb was moved
+  to some other tick instead - "the orbs are barely being buffered anymore". No macro file is read, no click is
+  ever re-timed to a file, and the `macro-timing` / `macro-window` / `macro-fps` / `key-macro` settings and the F7
+  binding are removed (a leftover `macro.gdr2` or `macro.txt` in the save folder is ignored; you can delete it).
+  Every press now goes to the orb rules first, exactly like v3.3.
+- v3.6 ship orb reach: in ship, a press that already flies fine used to be left alone even when it flew straight
+  past an orb you meant to hit. It is now offered to the orb search, and it is only ever moved for an orb timing
+  that clears the whole look-ahead - a press that was safe is never turned into a later death. The log says
+  `ORB ship reach +Nt (Mf): your ship press flew past the orb, holding it clicks the orb -> Kt (clears the look-ahead)`.
+  This is the Sweater Weather case: narrow ship corridors where the orb is the click and the safe-looking press is
+  the wrong one.
+- v3.6 orb count: the log/`F8` export now says how many clicks this level were held onto an orb
+  (`held onto an orb this level 17`), so orb buffering is a number you can watch instead of a feeling.
