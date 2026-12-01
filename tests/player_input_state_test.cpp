@@ -5,6 +5,9 @@
 
 struct Player {
     std::map<int, bool> m_holdingButtons;
+    bool m_controlsDisabled = false;
+    bool m_inputsLocked = false;
+    bool m_isLocked = false;
     bool m_jumpBuffered = false;
     bool m_wasJumpBuffered = false;
     unsigned char m_stateJumpBuffered = 0;
@@ -26,6 +29,9 @@ struct Player {
 int main() {
     Player real;
     real.m_holdingButtons = {{1, true}, {2, false}};
+    real.m_controlsDisabled = true;
+    real.m_inputsLocked = true;
+    real.m_isLocked = true;
     real.m_jumpBuffered = true;
     real.m_wasJumpBuffered = true;
     real.m_stateJumpBuffered = 3; // copy the counter, not just its truth value
@@ -64,4 +70,43 @@ int main() {
     player_input_state::copy(ghost, released);
     assert(ghost == released);
     assert(dualGhost == real);
+
+    // Checkpoint / startpos-held input is read from each player, not a shared
+    // input-cache bool. Missing entries and null players do not mutate the map.
+    assert(!player_input_state::jumpHeld(static_cast<Player const*>(nullptr)));
+    assert(!player_input_state::jumpHeld(&released));
+    assert(released.m_holdingButtons.empty());
+    assert(player_input_state::jumpHeld(&real));
+    ghost.m_holdingButtons = {{1, false}, {2, true}};
+    assert(!player_input_state::jumpHeld(&ghost));
+    assert(ghost.m_holdingButtons.size() == 2);
+
+    struct ControlsPlayer : Player {
+        int presses = 0, releases = 0;
+        void pushButton(int button) {
+            ++presses;
+            if (!m_inputsLocked) {
+                m_holdingButtons[button] = true;
+            }
+        }
+        void releaseButton(int button) {
+            ++releases;
+            if (!m_inputsLocked) {
+                m_holdingButtons[button] = false;
+            }
+        }
+    } controlled;
+    assert(player_input_state::applyGhostJump(controlled, true, 1));
+    assert(controlled.presses == 1);
+    assert(!player_input_state::applyGhostJump(controlled, false, 1));
+    assert(controlled.releases == 1);
+    controlled.m_controlsDisabled = true;
+    assert(!player_input_state::applyGhostJump(controlled, true, 1));
+    assert(controlled.presses == 1); // layer-level Options gate is respected
+    controlled.m_controlsDisabled = false;
+    controlled.m_inputsLocked = true;
+    assert(!player_input_state::applyGhostJump(controlled, true, 1)); // GD rejected the press
+    assert(controlled.presses == 2);
+    controlled.m_inputsLocked = false;
+    assert(player_input_state::applyGhostJump(controlled, true, 1)); // next start has control again
 }

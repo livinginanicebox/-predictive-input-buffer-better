@@ -1,4 +1,4 @@
-// Click Before Frames v2.97 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.98 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -22,6 +22,9 @@
 #include "wave_rescue_policy.hpp"
 #include "menu_shortcut.hpp"
 #include "player_input_state.hpp"
+#include "player_runtime_state.hpp"
+#include "attempt_state.hpp"
+#include "level_memory_policy.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCCircleWave.hpp>
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
@@ -214,6 +217,8 @@ namespace {
         bool realInput = false;
         bool appliedInput = false;
         bool isPlayer1 = true;
+        int restoreDepth = 0;        // nested GD reset / startpos / checkpoint restores
+        uint64_t attemptSerial = 0;  // do not measure motion across a restore inside update()
 
         bool enabled = true;
         int stage = 0;
@@ -225,6 +230,7 @@ namespace {
         int shift = 0;  // delay applied to inputs while the queue is active
 
         float tickLength = TICK;
+        bool haveTickLength = false; // the first real step after a restore replaces the default
         int sinceInput = 999;
         int rapid = 0;
 
@@ -744,13 +750,8 @@ namespace {
     }
 
     void pressGhost(PlayerObject* ghost, bool down) {
-        (ghost == buf.ghost1 ? buf.held1 : buf.held2) = down;
-        if (down) {
-            ghost->pushButton(PlayerButton::Jump);
-        }
-        else {
-            ghost->releaseButton(PlayerButton::Jump);
-        }
+        (ghost == buf.ghost1 ? buf.held1 : buf.held2) =
+            player_input_state::applyGhostJump(*ghost, down, PlayerButton::Jump);
     }
 
     void copyState(PlayerObject* ghost, PlayerObject* real) {
@@ -804,6 +805,7 @@ namespace {
         // its pushButton() is a no-op or it auto-jumps from hold, and the prediction
         // flips between right and wrong from click to click.
         player_input_state::copy(*ghost, *real);
+        player_runtime_state::copy(*ghost, *real);
         if (!buf.fullState) {
             return;
         }
@@ -817,13 +819,6 @@ namespace {
         ghost->m_maybeReverseSpeed = real->m_maybeReverseSpeed;
         ghost->m_reverseSyncStep = real->m_reverseSyncStep;
         ghost->m_speedMultiplier = real->m_speedMultiplier;
-        ghost->m_fixRobotJump = real->m_fixRobotJump;
-        ghost->m_enable22Changes = real->m_enable22Changes;
-        ghost->m_enableImpulseFix = real->m_enableImpulseFix;
-        ghost->m_totalTime = real->m_totalTime;
-
-        ghost->m_lastPosition = real->m_lastPosition;  // v2.18: spider / move triggers read it (CBF sets it per tick)
-
         // vertical motion
         ghost->m_yVelocityBeforeSlope = real->m_yVelocityBeforeSlope;
         ghost->m_yVelocityRelated = real->m_yVelocityRelated;
@@ -1161,18 +1156,13 @@ namespace {
     // v2.13 level memory. Each level is cut into half-block slices along x. Every buffer
     // decision is remembered at the slice where it was made, and ~0.4 s later it is
     // scored: still alive = it worked, died = it didn't. Over your runs this learns, per
-    // spot, which delays work there, where saves keep failing (the ghost doesn't match
-    // the level there: triggers, moving objects) and where you keep dying. Stored per
+    // spot, which delays work there and where you keep dying. Past failures are
+    // diagnostics only: a different startpos can reach this X in a different state. Stored per
     // level in the mod's save folder, so it carries over between sessions.
     constexpr float SLICE = 15.f;          // half a block
     constexpr int OUTCOME_TICKS = 90;      // alive this long after a decision = it worked
 
-    struct Spot {
-        uint32_t ok = 0;        // saves here that you survived
-        uint32_t bad = 0;       // saves here followed by a death
-        uint32_t deaths = 0;    // deaths after any decision here
-        uint32_t delaySum = 0;  // sum of the delays of the saves that worked
-    };
+    using Spot = level_memory_policy::Spot;
 
     std::unordered_map<int, Spot> memory;
     std::string memoryKey;
@@ -1184,7 +1174,6 @@ namespace {
         int slice = 0;
         int tick = 0;
         int delay = 0;
-        bool skipped = false;  // v2.64: a save was held back here because of memory
     } pending;
 
     int sliceOf(PlayerObject* p) {
@@ -1193,18 +1182,7 @@ namespace {
 
     // A spot plus its two neighbours: the same gap is never hit at exactly the same x.
     Spot spotAround(int slice) {
-        Spot sum;
-        for (int s = slice - 1; s <= slice + 1; ++s) {
-            auto it = memory.find(s);
-            if (it == memory.end()) {
-                continue;
-            }
-            sum.ok += it->second.ok;
-            sum.bad += it->second.bad;
-            sum.deaths += it->second.deaths;
-            sum.delaySum += it->second.delaySum;
-        }
-        return sum;
+        return level_memory_policy::around(memory, slice);
     }
 
     std::filesystem::path memoryFile() {
@@ -1310,7 +1288,7 @@ namespace {
         if (pending.active && tickCount - pending.tick >= st(30)) {
             creditPending();
         }
-        pending = { true, sliceOf(p1), tickCount, delay, false };
+        pending = { true, sliceOf(p1), tickCount, delay };
     }
 
     void memoryTick() {
@@ -1318,8 +1296,6 @@ namespace {
             creditPending();
         }
     }
-
-    bool memorySaysSkip(int slice);
 
     void memoryDeath() {
         if (!pending.active) {
@@ -1331,47 +1307,14 @@ namespace {
         if (pending.delay > 0) {
             ++spot.bad;
         }
-        // v2.64: memory held a save back and you died anyway, so leaving the input alone
-        // isn't working either: take back one failed save, so after a death or two the mod
-        // tries saving here again instead of skipping this spot forever (first jump of
-        // Slaughterhouse, after older versions' bad saves there).
-        if (pending.skipped) {
-            int worst = pending.slice;
-            for (int s = pending.slice - 1; s <= pending.slice + 1; ++s) {
-                auto it = memory.find(s);
-                if (it != memory.end() && it->second.bad > memory[worst].bad) {
-                    worst = s;
-                }
-            }
-            if (memory[worst].bad > 0) {
-                --memory[worst].bad;
-            }
-            if (!memorySaysSkip(pending.slice)) {
-                say("memory: died with the input left alone, saves will be tried here again");
-            }
-        }
+        // Failures remain useful diagnostics, but never blacklist this X. A
+        // different startpos/checkpoint can reach it in an entirely different state.
         memoryChanged();
     }
 
-    // Saves made here keep ending in deaths: the ghost is wrong at this spot, leave it alone.
-    bool memorySaysSkip(int slice) {
-        if (!buf.learn) {
-            return false;
-        }
-        auto spot = spotAround(slice);
-        return spot.bad >= 2 && spot.bad > spot.ok;
-    }
-
-    // The delay that has worked here before (average of the saves you survived), or 0.
+    // Successful delays are hints only; current ghost physics always revalidates them.
     int memoryDelay(int slice) {
-        if (!buf.learn) {
-            return 0;
-        }
-        auto spot = spotAround(slice);
-        if (spot.ok < 2) {
-            return 0;
-        }
-        return st(static_cast<int>(std::lround(static_cast<double>(spot.delaySum) / spot.ok)));
+        return st(level_memory_policy::delayHint(spotAround(slice), buf.learn));
     }
 
     bool memoryRisky(int slice) {
@@ -1472,13 +1415,13 @@ namespace {
     void releaseAutoClicks() {
         if (buf.auto1) {
             if (!buf.held1 && buf.ghost1) {
-                buf.ghost1->releaseButton(PlayerButton::Jump);
+                player_input_state::applyGhostJump(*buf.ghost1, false, PlayerButton::Jump);
             }
             buf.auto1 = false;
         }
         if (buf.auto2) {
             if (!buf.held2 && buf.ghost2) {
-                buf.ghost2->releaseButton(PlayerButton::Jump);
+                player_input_state::applyGhostJump(*buf.ghost2, false, PlayerButton::Jump);
             }
             buf.auto2 = false;
         }
@@ -1536,7 +1479,10 @@ namespace {
         if (second) {
             copyState(buf.ghost2, p2);
         }
-        buf.held1 = buf.held2 = buf.appliedInput;
+        // GD can restore a held jump without passing through handleButton (practice
+        // checkpoints / startpos mods). Each player's actual state is authoritative.
+        buf.held1 = player_input_state::jumpHeld(p1);
+        buf.held2 = second && player_input_state::jumpHeld(p2);
         buf.auto1 = buf.auto2 = false;
         buf.autoAt1 = buf.autoAt2 = -1;
 
@@ -1597,15 +1543,13 @@ namespace {
             // ghost is still inside an orb by then.
             if (buf.autoAt1 >= 0 && tick >= buf.autoAt1) {
                 if (!buf.held1 && buf.ghost1->m_touchingRings->count() > 0) {
-                    buf.ghost1->pushButton(PlayerButton::Jump);
-                    buf.auto1 = true;
+                    buf.auto1 = player_input_state::applyGhostJump(*buf.ghost1, true, PlayerButton::Jump);
                 }
                 buf.autoAt1 = -2;
             }
             if (second && buf.autoAt2 >= 0 && tick >= buf.autoAt2) {
                 if (!buf.held2 && buf.ghost2->m_touchingRings->count() > 0) {
-                    buf.ghost2->pushButton(PlayerButton::Jump);
-                    buf.auto2 = true;
+                    buf.auto2 = player_input_state::applyGhostJump(*buf.ghost2, true, PlayerButton::Jump);
                 }
                 buf.autoAt2 = -2;
             }
@@ -2792,7 +2736,7 @@ namespace {
         buf.orbClick = false;  // orbs only through the recorded inputs
         buf.retapAt = -1;
         copyState(buf.ghost1, p1);
-        buf.held1 = false;
+        buf.held1 = player_input_state::jumpHeld(p1);
         buf.auto1 = false;
         buf.autoAt1 = -1;
         size_t next = 0;
@@ -3204,7 +3148,7 @@ namespace {
         clickStart = std::chrono::steady_clock::now();
         clickBudget();
         auto* layer = GameManager::get()->m_playLayer;
-        if (!layer) {
+        if (!layer || buf.restoreDepth > 0) {
             return false;
         }
 
@@ -3490,12 +3434,8 @@ namespace {
             int orbLanded = 0;
             int orbJudged = 0;  // v2.95: the look-ahead the orb path was actually judged with
             bool originalOrbUsed = false;
-            // Previously failed saves should not permanently block an airborne orb
-            // press: the player may still want that orb despite a predicted death.
-            int k = memorySaysSkip(sliceOf(p1)) && grounded
-                ? 0
-                : alignOrb(layer, p1, p2, dual, horizon, releaseAfter, memoryDelay(sliceOf(p1)), &orbLanded, fullOnlyAlign, !grounded, grounded,
-                      originalOrbUsed, &orbJudged, anyShip);
+            int k = alignOrb(layer, p1, p2, dual, horizon, releaseAfter, memoryDelay(sliceOf(p1)), &orbLanded,
+                fullOnlyAlign, !grounded, grounded, originalOrbUsed, &orbJudged, anyShip);
             if (originalOrbUsed) {
                 buf.appliedInput = down;
                 return false;
@@ -3748,16 +3688,8 @@ namespace {
             return false;
         }
 
-        // v2.13 memory: saves at this spot kept ending in deaths, so the prediction can't be
-        // trusted here. Leave the input alone.
+        // History can suggest a delay, never turn buffering off at a position.
         int slice = sliceOf(p1);
-        if (memorySaysSkip(slice)) {
-            say("memory: saves here failed before, input left alone");
-            decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
-            pending.skipped = true;
-            buf.appliedInput = down;
-            return false;
-        }
 
         int landed = 0;
         int saved = 0;
@@ -4070,6 +4002,36 @@ namespace {
             buf.shift = 0;
             buf.orbQueue = false;
         }
+    }
+
+    void beginAttemptRestore() {
+        benchFinish();
+        benchNeedStart = true;
+        endAttempt();
+        ++buf.attemptSerial;
+        attempt_state::reset(buf);
+        forgetPress();
+        tapHold = {};
+        robotHold = {};
+        pending = {}; // never score a previous attempt after a manual restart
+        watched.clear();
+        movingNow.clear();
+        movers.clear();
+        drift = {};
+        buf.harmless.clear();
+        buf.simUsed.clear();
+        buf.gravityPortals.clear();
+        buf.orbsUsed.clear();
+        buf.simDisabled.clear();
+        buf.snapshots.clear();
+        if (buf.pathNode) {
+            buf.pathNode->clear();
+        }
+    }
+
+    void finishAttemptRestore(PlayLayer* layer) {
+        // Do not inject a release/press here: GD has just restored its own input.
+        attempt_state::syncInput(buf, layer->m_player1, layer->m_player2);
     }
 }
 
@@ -4468,13 +4430,18 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v2.97 loaded (GD 2.2091 / Geode 6). F3 opens the menu, F6 cycles the stage, F10 shows the path");
+    say("v2.98 loaded (GD 2.2091 / Geode 6). F3 opens the menu, F6 cycles the stage, F10 shows the path");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
     static void onModify(auto& self) {
         (void)self.setHookPriority("PlayLayer::destroyPlayer", HOOK_PRIORITY);
         (void)self.setHookPriority("PlayLayer::playEndAnimationToPos", HOOK_PRIORITY);
+        (void)self.setHookPriority("PlayLayer::init", HOOK_PRIORITY);
+        (void)self.setHookPriority("PlayLayer::setupHasCompleted", HOOK_PRIORITY);
+        (void)self.setHookPriority("PlayLayer::resetLevel", HOOK_PRIORITY);
+        (void)self.setHookPriority("PlayLayer::resetLevelFromStart", HOOK_PRIORITY);
+        (void)self.setHookPriority("PlayLayer::loadFromCheckpoint", HOOK_PRIORITY);
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
@@ -4521,10 +4488,13 @@ class $modify(BufPlayLayer, PlayLayer) {
     }
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+        // Initialization can itself reset / restore players. Do not use the last
+        // level's ghosts or intercept setup inputs while that is in progress.
+        dropGhosts();
+        attempt_state::RestoreScope restore(buf, beginAttemptRestore, [this] { finishAttemptRestore(this); });
         if (!PlayLayer::init(level, dontCreateObjects)) {
             return false;
         }
-        dropGhosts();
         readSettings();
         applyStage();
         exportLines.clear();
@@ -4648,13 +4618,13 @@ class $modify(BufPlayLayer, PlayLayer) {
         // layer, dark or glow shaders could hide the path completely.
         (m_aboveShaderObjectLayer ? m_aboveShaderObjectLayer : m_objectLayer)->addChild(buf.pathNode, 9999);
 
-        buf.realInput = false;
-        buf.appliedInput = false;
-        buf.isPlayer1 = true;
-        buf.sinceInput = 999;
-        buf.rapid = 0;
-        forgetPress();
-        return true;
+        return true; // the restore scope synchronizes the final real input state
+    }
+
+    // setupHasCompleted can run after init when the level is loaded in stages.
+    void setupHasCompleted() {
+        attempt_state::RestoreScope restore(buf, beginAttemptRestore, [this] { finishAttemptRestore(this); });
+        PlayLayer::setupHasCompleted();
     }
 
     void onQuit() {
@@ -4674,20 +4644,18 @@ class $modify(BufPlayLayer, PlayLayer) {
     }
 
     void resetLevel() {
-        benchFinish();
-        benchNeedStart = true;
-        endAttempt();
-        buf.usedThisAttempt = false;
-        buf.shipTapStreak = 0;
-        buf.shipStraight = false;
-        resetPending();
-        forgetPress();
-        if (buf.pathNode) {
-            buf.pathNode->clear();
-        }
-        buf.autoReleased = false;
-        drift.active = false;
+        attempt_state::RestoreScope restore(buf, beginAttemptRestore, [this] { finishAttemptRestore(this); });
         PlayLayer::resetLevel();
+    }
+
+    void resetLevelFromStart() {
+        attempt_state::RestoreScope restore(buf, beginAttemptRestore, [this] { finishAttemptRestore(this); });
+        PlayLayer::resetLevelFromStart();
+    }
+
+    void loadFromCheckpoint(CheckpointObject* checkpoint) {
+        attempt_state::RestoreScope restore(buf, beginAttemptRestore, [this] { finishAttemptRestore(this); });
+        PlayLayer::loadFromCheckpoint(checkpoint);
     }
 
     void playEndAnimationToPos(CCPoint position) {
@@ -4785,12 +4753,17 @@ class $modify(BufPlayerObject, PlayerObject) {
     // Runs 240x/sec per player. Ghost steps (during a simulation) skip straight to
     // the original; F6 is no longer polled here (see BufKeyboard below).
     void update(float dt) {
-        if (buf.simulating) {
+        if (buf.simulating || buf.restoreDepth > 0) {
             PlayerObject::update(dt);
             return;
         }
         auto* layer = GameManager::get()->m_playLayer;
-        if (layer && this == layer->m_player1) {
+        bool isP1 = layer && this == layer->m_player1;
+        auto const attempt = buf.attemptSerial;
+        if (isP1) {
+            // Sample before predictions / CBF callbacks, including the first tick
+            // after startpos, checkpoint or 0%. Never use the last run's step size.
+            attempt_state::observeStep(buf, dt);
             ++tickCount;
             ++logClock;
             if (buf.enabled) {
@@ -4816,7 +4789,6 @@ class $modify(BufPlayerObject, PlayerObject) {
             }
         }
 
-        bool isP1 = layer && this == layer->m_player1;
         if (isP1) {
             // v2.37: getPosition() is updated every physics step; PlayerObject::m_position lags
             // behind, which kept CBF sync, the drift check, path view and memory slices off.
@@ -4825,19 +4797,14 @@ class $modify(BufPlayerObject, PlayerObject) {
         }
         PlayerObject::update(dt);
         if (isP1) {
-            benchStep(this);
             buf.inRealUpdate = false;
-            float dx = getPosition().x - buf.tickStartX;
-            if (std::abs(dx) > 0.01f) {
-                buf.tickDx = dx;
-            }
-            // The ghost must step with the dt the real player gets. v2.23: with unlocked FPS the
-            // step length jitters from frame to frame, so use a running average; a big jump
-            // (FPS cap or time warp changed) is taken over straight away. (P1 only: with CBF,
-            // P2 can be stepped in pieces of a tick.)
-            if (dt > 0.f) {
-                float avg = buf.tickLength;
-                buf.tickLength = (avg > 0.f && std::abs(dt - avg) < avg * 0.3f) ? avg * 0.9f + dt * 0.1f : dt;
+            // A restart inside update must not turn a startpos teleport into tickDx.
+            if (attempt == buf.attemptSerial) {
+                benchStep(this);
+                float dx = getPosition().x - buf.tickStartX;
+                if (std::abs(dx) > 0.01f) {
+                    buf.tickDx = dx;
+                }
             }
         }
     }
@@ -5152,6 +5119,12 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
+        if (buf.restoreDepth > 0) {
+            // GD / startpos mods restore their own buttons. Do not buffer those
+            // events, learn tap lengths from them, or replay them on the next tick.
+            GJBaseGameLayer::handleButton(down, button, isPlayer1);
+            return;
+        }
         if (!buf.simulating && button == 1 && !buf.injecting) {
             auto* p1 = this->m_player1;
             if (down || (p1 && (p1->m_isDart || p1->m_isRobot))) {
@@ -5201,7 +5174,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         // v2.2 calculation mode: assume you click every orb you touch, on time. Without
         // this the ghost (which only has the one click being tested) misses the next orb in a
         // chain, falls, and the mod thinks a perfectly good click is a death.
-        if (buf.simulating && buf.orbClick) {
+        if (buf.simulating && buf.orbClick && !player->m_controlsDisabled) {
             bool first = player == buf.ghost1;
             bool& held = first ? buf.held1 : buf.held2;
             bool& autoClick = first ? buf.auto1 : buf.auto2;
@@ -5212,8 +5185,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 }
             }
             else if (!held && !autoClick) {
-                player->pushButton(PlayerButton::Jump);
-                autoClick = true;
+                autoClick = player_input_state::applyGhostJump(*player, true, PlayerButton::Jump);
             }
         }
     }

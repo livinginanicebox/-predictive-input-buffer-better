@@ -2,7 +2,7 @@
 
 ## Compatibility
 
-**v2.97 targets Geometry Dash 2.2091 on Windows and requires Geode 6.1.0 or newer.** It retains the stronger orb buffering from v2.96. Older GD 2.2081 / Geode 5 installs should keep v2.96 instead; changing only the manifest is not sufficient because the game bindings and Geode API changed.
+**v2.98 targets Geometry Dash 2.2091 on Windows and requires Geode 6.1.0 or newer.** It fixes reset/start-position state handling and retains the stronger orb buffering from v2.96. Older GD 2.2081 / Geode 5 installs should keep v2.96 instead; changing only the manifest is not sufficient because the game bindings and Geode API changed.
 
 Saved settings, learned level memory and run-check recordings keep their existing locations and formats. The GD 2.2091 ghost copies the current press's used-orb IDs and buffered jump state so previous predictions cannot leak their orb state into the next run. Use **Run check** after updating to compare a saved run against the new game version; a successful build is not a guarantee of identical in-game physics.
 
@@ -22,6 +22,14 @@ Alignment targets the first detected orb and can use a best-effort activation wh
 
 The effective orb reach is the larger of the orb window and F6 stage; ship stays within the orb window, and low latency mode caps orb delays at 4 ticks. Predictions are not guaranteed: two-player P2 and platformer movement remain unsupported, and prediction budgets and settings still apply. This buffers early clicks; it cannot rewind a click made after leaving an orb.
 
+## Consistent buffering at start positions and from 0%
+
+Level entry (including delayed setup), restarts from 0%, start-position resets and practice checkpoint loads now clear pending inputs, rapid-input streaks, auto-release state, moving-object tracking and the old CBF/timestep phase. Nested game reset calls synchronize held buttons only after the outermost restore finishes; setup inputs pass straight to GD instead of being buffered. The first real physics step supplies its timing before predictions and mid-tick inputs run. A restart no longer carries an unfinished memory outcome or tap-length samples into the next attempt.
+
+Every prediction reads each player's actual held jump and explicitly refreshes control locks, life state, physics-version flags, motion timers and additional ground/slope state. These essentials also copy with **Full ghost state** off. Ghost inputs respect disabled controls, including automatic orb clicks. Finally, learned failures no longer blacklist positions: two past failed saves used to disable ordinary buffering there while airborne orb alignment could still run. Successful memory timings remain hints and are re-simulated before use; existing memory files do not need to be deleted.
+
+Your F6 stage, custom window, orb improvements and other settings are preserved. The practice-only, ship-buffer, training-mode and other opt-in switches still apply. These changes have standalone regression coverage; they do not replace testing the affected start positions in Geometry Dash.
+
 ## Tight wave corridors
 Wave predictions account for gravity portals even with smart prediction off, and each player in dual can activate the portal in a prediction. While a normal-wave sequence is queued, fast inputs keep their timing instead of being collapsed by the spam guard. Both release-to-press and press-to-release follow-up turns are checked, including after gravity changes. Wave saves are checked through the full lookahead or a validated turn-away rather than accepting a short-lived improvement. These checks are limited by the selected stage and prediction time budget; the old v4.6 wave option retains its original queue rules.
 
@@ -38,7 +46,7 @@ The ghost copies the player's gravity and direction for both upright and upside-
 - v2.8: the ghost copies the full player state (slopes, reverse, sideways, forces, dash), size portals are simulated and mirror portals no longer stop the prediction.
 - v2.10: wave tries 3 turn-away points, stops runs as soon as they are good enough (faster), and centers saves with a 1-tick safety margin. Console is see-through.
 - v2.12 robot: presses count as safe if some hold length survives; robot auto-release (practice only).
-- v2.13 level memory: learns per spot from your runs (delays that worked are tried first, spots where saves failed are left alone, risky spots marked in the path view).
+- v2.13 level memory: learns per spot from your runs (delays that worked are tried first, risky spots marked in the path view). Since v2.98, past failures never disable a fresh prediction.
 - v2.15 spider: flips are judged by landing on the new surface, and crashes you could flip away from count as safe.
 - v2.16 orbs: orbs usable on any tick inside them in predictions, orb alignment picks the best tick inside the orb, dash orbs held through in predictions, dash releases buffered, dash auto-release.
 - v2.23 unlocked FPS: all windows (look-ahead, delays, landing, spam gap, auto-release window, memory) are converted from 240/s ticks to the real physics step rate, and the ghost uses the average step length.
@@ -110,6 +118,8 @@ The ghost copies the player's gravity and direction for both upright and upside-
 
 - v2.97: update Windows compatibility to GD 2.2091 / Geode 6.1.0. Hook signatures now use the new standard-library containers and the two-argument PlayLayer initializer. Prediction state uses the current player field names, copies per-press used-orb IDs and buffered input even with full-state copying disabled, and drops the removed no-stick fields. The Geode 6 native-path bridge preserves existing settings, memory and replay file locations, including Unicode Windows paths. CMake 3.25 or newer is required to build the mod.
 
+- v2.98: fix inconsistent buffering at start positions and from 0%. All level-entry, staged-setup, restart-from-start and checkpoint restore paths use one nested-safe runtime reset; held inputs are synchronized after the game finishes restoring them. Pending delays, rapid-input streaks, auto-release flags, moving-object history, hold samples and unfinished learning outcomes cannot leak across attempts. The first real step updates timestep/CBF timing before prediction, and a reset inside an update cannot be mistaken for normal player motion. Ghosts refresh life/control state, per-player held buttons, physics flags, timers and additional slope/landing fields on every simulation, even with full-state copying off. Past failed saves no longer silently bypass ordinary or grounded-orb buffering at particular positions; learned timings are still rechecked. Orb contact-window and safe-window search behavior remains unchanged. Adds regression tests for restoration, input locks, state copying and memory hints, and runs standalone tests in the Windows build workflow.
+
 ## Development checks
 
 The policy tests run without Geometry Dash, Windows or the Geode SDK:
@@ -120,4 +130,4 @@ cmake --build build/policy-tests
 ctest --test-dir build/policy-tests --output-on-failure
 ```
 
-These cover the orb scan order and budget-limited coverage, target contact bounds, verified safe-window selection, learned hints, low-latency limits and the existing prediction / wave / menu policies. Building and testing the actual mod still requires the Windows Geode SDK and Geometry Dash.
+These cover nested attempt restores, per-player held input and control locks, timestep initialization, ghost runtime-state refresh, non-blocking memory hints, orb scan order and budget-limited coverage, target contact bounds, verified safe-window selection, low-latency limits and the existing prediction / wave / menu policies. Building and testing the actual mod still requires the Windows Geode SDK and Geometry Dash.

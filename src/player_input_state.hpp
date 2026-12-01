@@ -1,12 +1,40 @@
 #pragma once
 
 namespace player_input_state {
+    // Read without operator[]: querying input must not mutate the real player.
+    template <typename Player>
+    bool jumpHeld(Player const* player) {
+        if (!player) {
+            return false;
+        }
+        auto const it = player->m_holdingButtons.find(1);
+        return it != player->m_holdingButtons.end() && it->second;
+    }
+
+    // Options triggers gate input in the layer. Ghosts call PlayerObject directly,
+    // so respect that gate here too; never invent a held button if GD rejected it.
+    template <typename Player, typename Button>
+    bool applyGhostJump(Player& ghost, bool down, Button jump) {
+        if (!ghost.m_controlsDisabled) {
+            if (down) {
+                ghost.pushButton(jump);
+            }
+            else {
+                ghost.releaseButton(jump);
+            }
+        }
+        return jumpHeld(&ghost);
+    }
+
     // GD 2.2091 tracks both buffered input and rings used during the current
     // press. Copy these even with "Full ghost state" off: a reused ghost must
     // neither carry a previous run's orb IDs nor re-use an orb the real player
     // already activated. Assignment keeps both players' containers independent.
     template <typename Player>
     void copy(Player& ghost, Player const& real) {
+        ghost.m_controlsDisabled = real.m_controlsDisabled;
+        ghost.m_inputsLocked = real.m_inputsLocked;
+        ghost.m_isLocked = real.m_isLocked;
         ghost.m_holdingButtons = real.m_holdingButtons;
         ghost.m_jumpBuffered = real.m_jumpBuffered;
         ghost.m_wasJumpBuffered = real.m_wasJumpBuffered;

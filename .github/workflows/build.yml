@@ -9,6 +9,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Configure standalone regression tests
+        run: cmake -S tests -B build/policy-tests
+      - name: Build standalone regression tests
+        run: cmake --build build/policy-tests --config Release
+      - name: Run standalone regression tests
+        run: ctest --test-dir build/policy-tests -C Release --output-on-failure
       - name: Build the mod
         uses: geode-sdk/build-geode-mod@main
         with:
