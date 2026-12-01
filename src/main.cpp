@@ -1,4 +1,4 @@
-// Click Before Frames v2.95 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.96 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -18,6 +18,7 @@
 //    dead flipGravity hook priority, optional console, in-game console (stage + live log, hidden by default).
 
 #include "prediction_policy.hpp"
+#include "orb_buffer_policy.hpp"
 #include "wave_rescue_policy.hpp"
 #include "menu_shortcut.hpp"
 #include <Geode/Geode.hpp>
@@ -212,6 +213,7 @@ namespace {
         int ticksWave = 2;
 
         std::deque<QueuedInput> queue;
+        bool orbQueue = false; // v2.96: rapid follow-ups must not collapse a saved orb timing
         int shift = 0;  // delay applied to inputs while the queue is active
 
         float tickLength = TICK;
@@ -234,6 +236,8 @@ namespace {
         int autoAt1 = -1, autoAt2 = -1;      // v2.26: tick a delayed orb auto-click fires (-1 none, -2 done)
         bool orbWasTiming = false;   // v2.26: the last orb save re-timed a press that was already in the orb
         bool orbWasGround = false;   // v2.93: the last orb save moved a ground press (a jump) into an orb
+        bool orbFragile = false;     // v2.96: the chosen timing failed the extra margin checks
+        bool fullOrbHorizon = false; // v2.96: orb probes / scores cannot stop early on landing
         int orbNowRet = 0;           // v2.87: ticks the click you actually made survived (for the log)
 
         bool tryBothOrbs = true;     // v2.4: if a run touches an orb and dies, retry with the other orb choice
@@ -309,7 +313,7 @@ namespace {
         bool usedThisAttempt = false;      // the buffer was on at some point of this attempt
         bool learn = true;           // v2.13: per-level memory learned from your runs
         bool fullState = true;       // v2.11.1: copy the full v2.8 player state into the ghost
-        int orbWindow = 16;          // v2.6: how far ahead (ticks) an orb may be for that
+        int orbWindow = orb_buffer_policy::DEFAULT_WINDOW; // v2.96: 16-frame orb window
         int simTick = 0;             // v2.6: tick of the current run
         GameObject* firstOrb = nullptr; // first orb encountered by this ghost run
         GameObject* usedOrb = nullptr;  // first orb actually activated by this ghost run
@@ -317,6 +321,7 @@ namespace {
         int orbUsedTick = -1;        // v2.6: first tick the current run actually used an orb
         int runOrbs = 0;             // v2.90: orbs the ghost clicked for you in the last run (diagnostic)
         int lastOrbTick = -1;        // v2.82: last tick the current run was still inside an orb
+        int lastFirstOrbTick = -1;   // v2.96: contact with the first target, not a later orb
         bool driftCheck = false;     // v2.4: log how far the real player strays from the prediction
         std::vector<CCPoint>* recordPath = nullptr;  // v2.4: ghost1 positions of the current run
         bool showPath = false;       // v2.11: draw the predicted path (F10)
@@ -461,6 +466,7 @@ namespace {
 
     void resetPending() {
         buf.queue.clear();
+        buf.orbQueue = false;
         buf.shift = 0;
         buf.releaseShift = 0;
     }
@@ -1518,6 +1524,7 @@ namespace {
         buf.usedOrb = nullptr;
         buf.orbUsedTick = -1;
         buf.lastOrbTick = -1;
+        buf.lastFirstOrbTick = -1;
         buf.runYRange = 0.f;
 
         bool second = dual && buf.ghost2 && p2;
@@ -1672,6 +1679,10 @@ namespace {
             if (buf.ghost1->m_touchingRings->count() > 0 || (second && buf.ghost2->m_touchingRings->count() > 0)) {
                 buf.lastOrbTick = tick;  // v2.82: still inside an orb at this tick
             }
+            if (buf.firstOrb && (buf.ghost1->m_touchingRings->containsObject(buf.firstOrb) ||
+                    (second && buf.ghost2->m_touchingRings->containsObject(buf.firstOrb)))) {
+                buf.lastFirstOrbTick = tick;
+            }
             if (shipRun) {
                 if (p1->m_isShip) {
                     float y = buf.ghost1->getPosition().y;
@@ -1701,7 +1712,9 @@ namespace {
             if (survived >= stopAt) {
                 break;
             }
-            if (flying && !ufoRun) {
+            // v2.96: the longer orb look-ahead must actually run. A landing used to
+            // end both the no-press probe and orb scoring early, hiding later orbs / hazards.
+            if (buf.fullOrbHorizon || (flying && !ufoRun)) {
                 continue;
             }
 
@@ -1950,421 +1963,244 @@ namespace {
         return st(mini ? std::max(20, wh - 15) : wh) + st(8);
     }
 
-    // v2.6 orb alignment: a press made a little before reaching an orb would be wasted
-    // (or jump off the ground instead). Find the delay that lands the press inside the
-    // orb, like the cube buffer does for jumps. Returns that delay, or 0.
-    // Prefer a fully safe timing. For an early airborne press, fall back to an
-    // activation of that same orb even if the predicted path later crashes.
+    // v2.96: search across the entire first orb pass before filling in individual
+    // ticks, then center the widest verified safe window. Later orbs cannot extend
+    // this target's contact range, and every candidate obeys the effective reach.
     int alignOrb(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int horizon, int releaseAfter, int learned, int* landed,
         bool fullOnly, bool preferOrb, bool groundPress, bool& originalOrbUsed, int* judgedWith = nullptr, bool shipAlign = false) {
         originalOrbUsed = false;
-        buf.orbWasGround = false;
-        int window = st(std::clamp(buf.orbWindow, 1, MAX_TICKS));
-        int found = 0;
-        SimEnd end;
-        buf.orbClick = false;  // the press being tested is the orb click
         buf.orbWasTiming = false;
         buf.orbWasGround = false;
+        buf.orbFragile = false;
+        buf.orbNowRet = 0;
+        *landed = 0;
+        if (judgedWith) {
+            *judgedWith = horizon;
+        }
+        // Restore simulation-only switches on every return, including safe original clicks.
+        struct OrbRunGuard {
+            bool click = buf.orbClick;
+            bool skip = buf.skipPress;
+            bool full = buf.fullOrbHorizon;
+            float shift = buf.ghostShiftX;
+            ~OrbRunGuard() {
+                buf.orbClick = click;
+                buf.skipPress = skip;
+                buf.fullOrbHorizon = full;
+                buf.ghostShiftX = shift;
+            }
+        } guard;
+        buf.orbClick = false; // the press being tested must activate the orb itself
+        buf.fullOrbHorizon = true;
 
-        // v2.95: the reach is at least the alignment window, but never shorter than the stage's
-        // max delay. A press made just in front of an orb whose distance is under the stage's
-        // buffer used to be "inside the window" and only ever searched with a setting-sized
-        // look-ahead; the crash behind the orb was past the end of it, the orb path read safe
-        // and the click passed through unsaved. How early you are is how much delay the buffer
-        // can hold, so the search now spans that whole distance.
-        int reach = st(std::clamp(std::max(buf.orbWindow, buf.ticksAll), 1, MAX_TICKS));
-
-        // 1. Cheap probe: without pressing, does the ghost reach an orb soon?
-        // v2.94: a press that already touches one orb may be aimed at the NEXT one (frame
-        // perfect ship orb chains, "jumps through gaps" orbs) - if the first orb's own timings
-        // cannot be used, the probe is re-run letting go first so the next orb is found.
-        // v2.95: the probe must always be the long one. The short probe stopped at the old
-        // window, so a frame-perfect orb a few ticks past it was never seen at all.
+        int window = st(std::clamp(buf.orbWindow, 1, MAX_TICKS));
+        int reach = orb_buffer_policy::alignmentReach(window, st(std::clamp(buf.ticksAll, 0, MAX_TICKS)),
+            shipAlign, buf.lowLatency, st(4));
+        if (reach <= 0) {
+            return 0;
+        }
+        // One full no-press probe. The old far-orb branch was unreachable because
+        // reach already included the stage; repeating that probe only wasted budget.
+        SimEnd end;
         buf.skipPress = true;
         simulate(layer, p1, p2, dual, 0, true, reach + 2, -1, reach + 2, &end);
-        // v2.94: if nothing is inside the alignment window, look further ahead (up to the
-        // stage's max delay). An orb in open air has nothing above or below it, so pressing
-        // now is "safe", the press was applied right away and the orb was never clicked -
-        // you just fell through it. With a longer probe it can be held until you're inside.
-        int stageCap = st(buf.ticksAll);
-        if (buf.lowLatency) {
-            stageCap = std::min(stageCap, st(4));
-        }
-        // v2.94: ship is never held back by a far-away orb - that would change its line for
-        // ticks where you were just flying. Ship orbs are handled inside the window only.
-        // v2.95: at least the old 30-frame probe, and never longer than the stage's max delay -
-        // a hold the buffer could not produce is not reachable anyway, and the orb's lateral
-        // distance is not the delay the press needs.
-        int probeEnd = shipAlign ? std::min(window, reach) : stageCap;
-        // v2.95: ground presses probe too. "Click the orb from the platform" is an orb a few
-        // ticks past the alignment window, and skipping the probe left it to the plain jump.
-        if (buf.firstOrbTick < 0 && fullOnly && !shipAlign && probeEnd > window && clickMs() < buf.budgetMs * 0.5) {
-            simulate(layer, p1, p2, dual, 0, true, probeEnd + 2, -1, probeEnd + 2, &end);
-        }
         buf.skipPress = false;
         int touch = buf.firstOrbTick;
-        int lastTouch = buf.lastOrbTick;
+        int lastTouch = buf.lastFirstOrbTick;
+        int chainLastTouch = buf.lastOrbTick;
         GameObject* targetOrb = buf.firstOrb;
-        // v2.82: candidate presses span the whole pass through the orb (the no-press
-        // probe saw exactly how long you're inside it), not just the first 6 ticks
-        // (1.5f). A frame-perfect orb usually has to be clicked deep inside it.
-        // v2.95: and they span the full reach, not only the old window.
-        // v2.95: never shorter than the old +6t scan, even when the orb is further away than the
-        // stage's max delay: those first ticks are the ones the buffer can actually deliver.
-        int scanEnd = std::max(std::min(reach, lastTouch >= touch ? lastTouch + 1 : touch + st(6)), touch + st(6));
-        // v2.83: the old +6t scans always finish again. v2.82 put the budget cut at
-        // the top of the whole-orb loop, so at high FPS it could stop before even
-        // the old range ran. Past these limits the scan is opportunistic, and a
-        // deep candidate is otherwise opportunistic; airborne orb intent may use
-        // a non-safe activation as a fallback.
-        int legacyAlignEnd = std::min(scanEnd, touch + st(6));
-        std::string trace;  // v2.42: what was tried, for the explain log
-        // v2.90: half a tick of x movement each way (normal speed 0.9 = 311.58 units a second).
-        // Used both to decide whether the click you made is really safe - not just at the exact
-        // predicted spot - and to pick a re-timed tick that is.
+        if (!targetOrb || touch < 0 || touch > reach) {
+            return 0;
+        }
+        auto range = orb_buffer_policy::clickRange(touch, lastTouch, reach);
+        bool onOrb = prediction_policy::pressOnOrb(touch, buf.queue.empty());
+        int chain = std::clamp(std::max(touch, chainLastTouch) / st(24) + 1, 1, 4);
+        // Ship keeps its existing judgement horizon so working feathers stay untouched.
+        int judge = shipAlign ? horizon : prediction_policy::orbChainLookahead(horizon, chain, st(24), st(260));
+        if (judgedWith) {
+            *judgedWith = judge;
+        }
         float orbShift = std::max(0.3f, 0.5f * (311.58f / 240.f) * (std::abs(p1->m_playerSpeed) / 0.9f));
-        // v2.92: `sameOrb` is only required when picking a re-timed tick. For "is the click you
-        // made safe", the shifted ghost is 0.6px away and may legitimately touch the orb a tick
-        // earlier or later - what matters is that it survives, not which orb it used. Requiring the
-        // same orb there made almost every click "fragile" and sent it down the re-time path.
-        auto holdsUp = [&](int k, int need, int judge, bool sameOrb = true) {
+        auto holdsUp = [&](int k, int need, bool sameTarget = true) {
             for (float off : { orbShift, -orbShift }) {
                 buf.ghostShiftX = off;
                 SimEnd e;
                 int ret = simulate(layer, p1, p2, dual, k, true, judge, releaseAfter, judge, &e);
-                bool ok = ret >= need && (!sameOrb || prediction_policy::sameOrb(targetOrb, buf.usedOrb));
-                buf.ghostShiftX = 0.f;
-                if (!ok) {
+                buf.ghostShiftX = guard.shift;
+                if (e == SimEnd::StopSearch || ret < need || (sameTarget && !prediction_policy::sameOrb(targetOrb, buf.usedOrb))) {
                     return false;
                 }
             }
             return true;
         };
-
-        // v2.95: an orb you are already touching is always an orb click, on the ground too.
-        // Before, a ground press sitting on an orb returned at "ground jump is safe" whenever the
-        // jump happened to survive its look-ahead, and the press reached the game as a plain jump
-        // instead of firing the orb you clicked.
-        bool onOrb = prediction_policy::pressOnOrb(touch, buf.queue.empty());
-        // v2.95: the orb pass gets a longer look-ahead than the setting-sized one. A press that
-        // is early for an orb chain (or for the obstacle right behind the orb) only shows its
-        // crash past the old end, read "safe" there and was passed through - the "nothing beats
-        // my click" case. One extra well-spaced orb's worth per orb in the pass, capped so big
-        // stages don't turn every orb click into a whole-level simulation.
-        int orbChain = touch >= 0 ? std::clamp((lastTouch >= touch ? lastTouch : touch) / st(24) + 1, 1, 4) : 1;
-        int orbHorizon = prediction_policy::orbChainLookahead(horizon, orbChain, st(24), st(260));
-        // v2.95: ship keeps its v2.94 judgement horizon exactly. A longer one would call a
-        // working feather unsafe and send it down the re-time path that pushed the ship off its
-        // line - the complaint v2.94 fixed.
-        int orbJudge = shipAlign ? horizon : orbHorizon;
-        if (judgedWith) {
-            *judgedWith = orbJudge;
+        std::string trace;
+        int now = simulate(layer, p1, p2, dual, 0, true, judge, releaseAfter, judge, &end);
+        buf.orbNowRet = now;
+        bool immediateOrb = buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2);
+        if (prediction_policy::leaveSafeInput(shipAlign, now >= judge) && !immediateOrb) {
+            return 0;
         }
-
-        if (touch >= 0 && (touch <= reach || onOrb)) {
-            // 2. Pressing now already uses an orb (e.g. held into it).
-            int now = simulate(layer, p1, p2, dual, 0, true, orbJudge, releaseAfter, orbJudge, &end);
-            buf.orbNowRet = now;
-            // v2.94: a ship press that already survives is NEVER moved. Holding a feather back to
-            // catch an orb would change the ship's line for those ticks - ship orb clicks are
-            // aligned only when the press as made is not safe (then the orb is what saves it).
-            if (prediction_policy::leaveSafeInput(shipAlign, now >= orbJudge) && !(buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2))) {
-                buf.orbClick = buf.assumeOrbs;
+        bool nowUses = immediateOrb || (buf.orbUsedTick >= 0 && now >= judge);
+        bool retiming = false;
+        if (nowUses) {
+            // The no-press path and the real click can encounter different overlapping
+            // orbs. Never move a real orb click onto the probe's different target.
+            if (!prediction_policy::sameOrb(targetOrb, buf.usedOrb)) {
+                originalOrbUsed = true;
                 return 0;
             }
-            // v2.87: "this press uses an orb" means it activates one right now - not that the
-            // held player happens to pass through an orb many ticks later (that press is not an
-            // orb click, and re-timing it was a waste of the budget). A press that activates an
-            // orb and already survives the look-ahead counts too: a working click is left alone.
-            bool nowUses = (buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2)) || (buf.orbUsedTick >= 0 && now >= orbJudge);
-            // If the player's actual timing already activates an orb, never change
-            // that decision just because a prediction dislikes the resulting path.
-            // v2.86: with "Orb timing" on, a press inside the orb whose path does NOT
-            // survive the look-ahead is re-timed tick by tick inside the same orb below
-            // (before, this returned here, so orb timing never ran for a real orb click).
-            // A click that is already fully safe is always left exactly where it is.
-            bool retimingOrb = false;
-            if (nowUses) {
-                bool nowSafe = now >= orbJudge;
-                // v2.90: an orb click that only works at the exact predicted spot is one that dies
-                // for real - a fraction of a tick either way and the press lands outside the orb.
-                // That is why almost every orb click read "safe" and never got saved: re-time it
-                // like an unsafe click when it doesn't hold up.
-                // v2.94: ship orb clicks keep their timing too (same rule as ship presses): a
-                // straight-fly feather into an orb that works is not retimed for a fraction of a
-                // tick, which only moved the ship off its line.
-                if (nowSafe && buf.robustSaves && !shipAlign && clickMs() < buf.budgetMs && !holdsUp(0, orbJudge, orbJudge, false)) {
-                    nowSafe = false;
-                    if (buf.explain) {
-                        trace += " (safe only at the exact spot)";
+            bool safe = now >= judge;
+            if (safe && buf.robustSaves && !shipAlign && clickMs() < buf.budgetMs && !holdsUp(0, judge, false)) {
+                safe = false;
+                trace += " (safe only at the exact spot)";
+            }
+            if (!buf.orbTiming || safe) {
+                originalOrbUsed = true;
+                return 0;
+            }
+            retiming = true;
+            buf.orbWasTiming = true;
+        }
+        if (groundPress) {
+            bool nearOrb = prediction_policy::groundOrbIntent(touch, st(prediction_policy::GROUND_ORB_REACH));
+            if (now >= judge && !buf.orbAlignGround && !nearOrb && !onOrb) {
+                return 0; // an ordinary ground jump that works is not an orb request
+            }
+            buf.orbWasGround = !nowUses;
+        }
+        if (range.empty()) {
+            return 0;
+        }
+
+        int found = 0, bestRet = -1;
+        int fallbackK = 0, fallbackRet = -1;
+        bool wantOrb = preferOrb || onOrb || buf.orbWasGround;
+        int legacyEnd = std::min(range.last, touch + st(6));
+        int tried = 0;
+        int guaranteed = std::min(range.last - range.first + 1, st(6) + 2);
+        int lastReachable = range.last;
+        std::vector<int> safeTicks;
+        std::map<int, int> samples; // only actual activations of this target
+        double scanBudget = buf.robustSaves ? buf.budgetMs * 0.8 : buf.budgetMs;
+        orb_buffer_policy::scanDelays(range, learned, [&](int k) {
+            if (k > lastReachable) {
+                return true;
+            }
+            // Preserve the old small minimum pass, but spend it across the orb
+            // rather than only at its entry. Leave time for the margin checks.
+            if (tried >= guaranteed && clickMs() > scanBudget) {
+                return false;
+            }
+            ++tried;
+            int ret = simulate(layer, p1, p2, dual, k, true, judge, releaseAfter, judge, &end);
+            bool uses = prediction_policy::sameOrb(targetOrb, buf.usedOrb);
+            if (buf.explain) {
+                trace += fmt::format(" +{}:{}{}", k, ret, uses ? "o" : "-");
+            }
+            if (end == SimEnd::StopSearch) {
+                // Samples are not ordered: dying before this late press rules out
+                // later delays, NOT the earlier gaps we have yet to test.
+                lastReachable = std::min(lastReachable, k - 1);
+                return lastReachable >= range.first;
+            }
+            if (!uses) {
+                return true;
+            }
+            samples.emplace(k, ret);
+            if (wantOrb && (ret > fallbackRet || (ret == fallbackRet && k < fallbackK))) {
+                fallbackK = k;
+                fallbackRet = ret;
+            }
+            bool full = ret >= judge;
+            if (full) {
+                safeTicks.push_back(k);
+            }
+            bool late = prediction_policy::orbLateSave(now, ret, judge,
+                buf.lateCrash > 0 ? st(buf.lateCrash) : 0, retiming ? st(12) : st(ORB_RETIME_MARGIN));
+            bool needsFull = fullOnly || (!retiming && k > legacyEnd);
+            if (prediction_policy::orbPickUsable(uses, retiming, full, late, needsFull, now < judge,
+                    retiming ? ret > now : ret >= now) &&
+                (ret > bestRet || (ret == bestRet && k < found))) {
+                bestRet = ret;
+                found = k;
+                *landed = ret;
+            }
+            return true;
+        });
+        auto safeWindow = orb_buffer_policy::widestSafeWindow(std::move(safeTicks), range.center());
+        if (!safeWindow.empty()) {
+            found = safeWindow.center();
+            *landed = judge;
+        }
+        else if (!retiming && found == 0 && fallbackK > 0 &&
+                 (now < judge || fallbackRet >= st(buf.lateCrash) || fallbackRet >= now)) {
+            // Preserve early orb intent even when only a best-effort activation is
+            // available. A click that already used the orb never takes this fallback.
+            found = fallbackK;
+            *landed = fallbackRet;
+        }
+        // v2.96: early alignment and learned timings get the same margin check as
+        // in-orb re-timing. Alternatives must have actually activated this orb in a
+        // nominal run too; shifted-only guesses are not verified safe windows.
+        if (found > 0 && buf.robustSaves && clickMs() < buf.budgetMs) {
+            int need = *landed;
+            if (!holdsUp(found, need)) {
+                buf.orbFragile = true;
+                std::vector<int> alternatives;
+                for (auto const& [k, ret] : samples) {
+                    if (k != found && ret >= need) {
+                        alternatives.push_back(k);
                     }
                 }
-                if (!buf.orbTiming || nowSafe) {
-                    originalOrbUsed = true;
-                    buf.orbClick = buf.assumeOrbs;
-                    return 0;
-                }
-                retimingOrb = true;
-                buf.orbWasTiming = true;
-            }
-            if (groundPress) {
-                // v2.93: on the ground a press is a JUMP, so an orb you mean to click never fires
-                // and you jump into whatever is in front of you (a wall of spikes). If that jump
-                // is a death, keep the press back until the ghost is inside the orb: then the
-                // click flips / boosts you and you fall or fly where you wanted to go.
-                // v2.94: an orb the press is already on (within a frame) is clicked as well, even
-                // when the jump is fine - an orb in open air used to be skipped entirely because
-                // nothing above or below it made the jump look like a death.
-                bool nearOrb = prediction_policy::groundOrbIntent(touch, st(prediction_policy::GROUND_ORB_REACH));
-                // v2.95: `onOrb` (you are standing in the orb right now) overrides the jump:
-                // clicking an orb from a platform is the orb's click even when the plain jump
-                // would have survived, and returning here left the mod jumping past it.
-                if (now >= orbJudge && !nearOrb && !onOrb) {
-                    // your ground jump is fine and there's no orb on you: leave it.
-                    if (buf.explain) {
-                        trace += " (ground jump is safe)";
+                // Coarse sampling may not have reached the neighboring ticks yet.
+                // Use any remaining budget to validate them before the shifted tests.
+                for (int k = std::max(range.first, found - st(3)); k <= std::min({ range.last, lastReachable, found + st(3) }); ++k) {
+                    if (k != found && !samples.contains(k)) {
+                        alternatives.push_back(k);
                     }
-                    buf.orbClick = buf.assumeOrbs;
-                    return 0;
                 }
-                if (buf.explain && now >= orbJudge) {
-                    trace += " (orb on you)";
-                }
-                // v2.94: the jump dies (v2.93) or the orb is on you - try the orb ticks. If no
-                // tick inside the orb beats pressing now, the click goes through untouched.
-                buf.orbWasGround = !nowUses && now < orbJudge;
-            }
-            // v2.95: `onOrb` in the air needs no extra handling - a press that is already on an
-            // orb is that orb's click, so the scan below moves it for a tick inside the orb that
-            // lives clearly longer than the click you made.
-            // Learned timings are valid only for the specific first orb ahead.
-            if (targetOrb && learned > 0 && learned <= reach) {
-                int ret = simulate(layer, p1, p2, dual, learned, true, orbJudge, releaseAfter, orbJudge, &end);
-                if (prediction_policy::sameOrb(targetOrb, buf.usedOrb) && ret >= orbJudge) {
-                    *landed = ret;
-                    buf.orbClick = buf.assumeOrbs;
-                    return learned;
-                }
-            }
-            {
-                // 3. Every delay while you're inside the orb whose press really uses it and
-                //    doesn't crash sooner than missing it would. v2.16: the one that lives
-                //    longest wins (earliest on a tie), instead of simply the first that hits
-                //    the orb: where in the orb you click changes where the orb sends you.
-                int bestRet = -1;
-                int fallbackK = 0, fallbackRet = -1;
-                // v2.95: a ground press whose jump is a death, or a press sitting on an orb,
-                // is an orb click just like an airborne one - its fallback onto the orb used to
-                // be disabled (preferOrb was "airborne only"), so the dying jump went through.
-                bool wantOrb = preferOrb || onOrb || buf.orbWasGround;
-                int runStart = -1, safeStart = -1, safeEnd = -1;
-                // v2.87: re-timing never uses the very last tick you are still touching the orb
-                // on - a prediction that is a fraction of a tick off would put the press outside
-                // the orb and the click would do nothing at all.
-                int endK = retimingOrb ? std::min(scanEnd, std::max(touch + 1, lastTouch)) : scanEnd;
-                for (int k = std::max(1, touch - 1); k <= endK; ++k) {
-                    if (k > legacyAlignEnd && clickMs() > buf.budgetMs) {
+                std::sort(alternatives.begin(), alternatives.end(), [found](int a, int b) {
+                    int da = std::abs(a - found), db = std::abs(b - found);
+                    return da != db ? da < db : a < b;
+                });
+                for (int k : alternatives) {
+                    if (clickMs() >= buf.budgetMs) {
                         break;
                     }
-                    int ret = simulate(layer, p1, p2, dual, k, true, orbJudge, releaseAfter, orbJudge, &end);
-                    bool uses = prediction_policy::sameOrb(targetOrb, buf.usedOrb);
-                    if (buf.explain) {
-                        trace += fmt::format(" +{}:{}{}", k, ret, uses ? "o" : "-");
-                    }
-                    if (end == SimEnd::StopSearch) {
-                        break;
-                    }
-                    // Even if no path is predicted safe, preserve the requested first orb.
-                    if (prediction_policy::betterOrbFallback(wantOrb, uses, ret, fallbackRet)) {
-                        fallbackK = k;
-                        fallbackRet = ret;
-                    }
-                    // v2.82: track the longest fully-safe tick run, centre picked below
-                    if (uses && ret >= orbJudge) {
-                        if (runStart < 0) {
-                            runStart = k;
-                        }
-                        if (k - runStart >= safeEnd - safeStart) {
-                            safeStart = runStart;
-                            safeEnd = k;
-                        }
-                    }
-                    else {
-                        runStart = -1;
-                    }
-                    // v2.87: re-timing a click that already used the orb has to be a REAL save.
-                    // Dying three ticks later is not one - claiming that is exactly what made
-                    // "ORB timing" show up right before a death ("sometimes it works, mostly it
-                    // doesn't"). Moving an early press onto the orb only has to not die sooner
-                    // than missing it would.
-                    // v2.88: "not a real save" does not have to mean "no click at all". A retime
-                    // that only dies to the NEXT obstacle is still worth taking (the same
-                    // late-crash rule the main search uses) instead of leaving the click exactly
-                    // where it kills you.
-                    // v2.92: when the click you made is a death, any tick inside the orb that lives
-                    // longer is an improvement - refusing them all meant the mod said "your click
-                    // beats the timing" and let a wrong click through untouched.
-                    // v2.95: the "nothing beats my click" case. When the click you made is
-                    // itself a death, an early press used to require a tick inside the orb that
-                    // clears the WHOLE look-ahead; a tick that pushes the crash plainly past the
-                    // orb (and the late-crash line) lost to nothing and the raw click was passed
-                    // straight through. That tick is now a save - for a press made on the orb and
-                    // for one held into it, including the fully-safe-rule modes (cube, robot).
-                    // A re-time of an orb click keeps its own v2.92 rule instead (any tick that
-                    // lives longer than the click you made, or the late-crash rule).
-                    bool full = ret >= orbJudge;
-                    bool dying = now < orbJudge;
-                    // v2.95: the late-crash line is what makes a dying click's orb timing a real
-                    // save - the tick lands in the orb and the crash that is left belongs to the
-                    // obstacle behind it. Without this every such tick lost to nothing and the
-                    // raw click was passed through unsaved ("nothing beats my click").
-                    bool late = prediction_policy::orbLateSave(now, ret, orbJudge,
-                        buf.lateCrash > 0 ? st(buf.lateCrash) : 0, retimingOrb ? st(12) : st(ORB_RETIME_MARGIN));
-                    // v2.94: deep-scan ticks and cube / robot / ship orb paths keep their
-                    // fully-safe rule; a click that already works is never replaced by a later
-                    // death (that is `dying`, below).
-                    bool needsFull = fullOnly || (!retimingOrb && k > legacyAlignEnd);
-                    if (!prediction_policy::orbPickUsable(uses, retimingOrb, full, late, needsFull, dying,
-                            retimingOrb ? ret > now : ret >= now)) {
+                    if (k > lastReachable) {
                         continue;
                     }
-                    if (ret > bestRet) {
-                        bestRet = ret;
+                    if (!samples.contains(k)) {
+                        SimEnd e;
+                        int ret = simulate(layer, p1, p2, dual, k, true, judge, releaseAfter, judge, &e);
+                        if (e == SimEnd::StopSearch) {
+                            lastReachable = std::min(lastReachable, k - 1);
+                            continue;
+                        }
+                        if (!prediction_policy::sameOrb(targetOrb, buf.usedOrb)) {
+                            continue;
+                        }
+                        samples.emplace(k, ret);
+                        if (ret < need || clickMs() >= buf.budgetMs) {
+                            continue;
+                        }
+                    }
+                    if (holdsUp(k, need)) {
                         found = k;
-                        *landed = ret;
+                        *landed = samples.at(k);
+                        buf.orbFragile = false;
+                        break;
                     }
                 }
-                if (safeStart >= 0) {
-                    found = (safeStart + safeEnd) / 2;
-                    *landed = orbJudge;
+                if (buf.orbFragile) {
+                    trace += " fragile";
                 }
-                if (retimingOrb && found > 0) {
-                    // v2.87/v2.88: a re-timed orb click should work in a real run too, not only at
-                    // the exact predicted spot. With "Robust saves" on, the tick is first tested
-                    // with the ghost half a tick ahead of and behind you: the middle of a fully-safe
-                    // window is tried, then the rest of that window, then the next few delays. When
-                    // none of them is robust the best pick is still used (and the log says
-                    // "fragile") - refusing to click at all was the worse outcome.
-                    int need = *landed;
-                    if (buf.robustSaves && clickMs() < buf.budgetMs && !holdsUp(found, need, orbJudge)) {
-                        int pick = 0;
-                        if (safeStart >= 0) {
-                            for (int k = safeStart; k <= std::min(safeEnd, endK); ++k) {
-                                if (clickMs() > buf.budgetMs) {
-                                    break;
-                                }
-                                if (k != found && holdsUp(k, orbJudge, orbJudge)) {
-                                    pick = k;
-                                    *landed = orbJudge;
-                                    break;
-                                }
-                            }
-                        }
-                        for (int k = found + 1; pick == 0 && k <= std::min(endK, found + st(3)); ++k) {
-                            if (clickMs() > buf.budgetMs) {
-                                break;
-                            }
-                            if (holdsUp(k, need, orbJudge)) {
-                                pick = k;
-                            }
-                        }
-                        if (pick > 0) {
-                            found = pick;
-                        }
-                        else if (buf.explain) {
-                            trace += " fragile";
-                        }
-                    }
-                }
-                else if (!retimingOrb && found == 0 && fallbackK > 0) {
-                    // v2.86: an airborne press that misses the orb may still fall back to an
-                    // activation of it even when no path is safe. That fallback is never used to
-                    // move a click that already used the orb.
-                    // v2.94: an orb with nothing above or below it used to be skipped entirely:
-                    // pressing now is "safe" (nothing to crash into), no tick inside the orb is
-                    // fully safe either, so the press was applied where it was and never hit the
-                    // orb. An airborne / ship press in front of an orb is that orb's click, so it
-                    // is still held onto it when the orb path lives long enough for the crash to
-                    // clearly be the NEXT obstacle (the same late-crash line best-effort saves use).
-                    // v2.95: `onOrb` is the same intent - a press already on the orb is that
-                    // orb's click, so its best activation is kept even when no path is fully safe.
-                    if (now < orbJudge || fallbackRet >= st(buf.lateCrash) || fallbackRet >= now) {
-                        found = fallbackK;
-                        *landed = fallbackRet;
-                    }
-                }
-            }
-            // "+k:ret o" means the press uses the intended orb and lives ret ticks.
-            if (buf.explain) {
-                say("orb: touch at t{}, press now {} -> {}t |{} => {}", touch, nowUses ? "uses it" : "misses it", now,
-                    trace.empty() ? " (nothing to try)" : trace, found > 0 ? fmt::format("+{}t", found) : std::string("no pick"));
             }
         }
-        else if (touch > window && touch > 0 && touch <= probeEnd && fullOnly && !shipAlign) {
-            // v2.94: the orb is further ahead than the alignment window. Hold the press until a
-            // tick inside it that clears the whole look-ahead - this is what used to do nothing
-            // at all (press applied to the game, orb missed, fall).
-            // v2.95: a far orb whose path only dies to what is behind it is still that orb's
-            // click: a timing that lives clearly past your click (and the late-crash line) is
-            // now used instead of the press going through unsaved. That is the other half of
-            // "nothing beats my click" - the orb was never reached at all.
-            int farChain = std::clamp((lastTouch >= touch ? lastTouch : touch) / st(24) + 1, 1, 4);
-            int farHorizon = prediction_policy::orbChainLookahead(orbHorizon, farChain, st(24), st(320));
-            int now = simulate(layer, p1, p2, dual, 0, true, farHorizon, releaseAfter, farHorizon, &end);
-            buf.orbNowRet = now;
-            int endK = std::min({ lastTouch >= touch ? lastTouch + 1 : touch + st(6), touch + st(6), probeEnd });
-            int runStart = -1, safeStart = -1, safeEnd = -1;
-            int lateK = 0, lateRet = -1;
-            for (int k = std::max(1, touch - 1); k <= endK; ++k) {
-                if (clickMs() > buf.budgetMs) {
-                    break;
-                }
-                int ret = simulate(layer, p1, p2, dual, k, true, farHorizon, releaseAfter, farHorizon, &end);
-                bool uses = prediction_policy::sameOrb(targetOrb, buf.usedOrb);
-                if (buf.explain) {
-                    trace += fmt::format(" +{}:{}{}", k, ret, uses ? "o" : "-");
-                }
-                if (end == SimEnd::StopSearch) {
-                    break;
-                }
-                if (uses && ret >= farHorizon) {
-                    if (runStart < 0) {
-                        runStart = k;
-                    }
-                    if (k - runStart >= safeEnd - safeStart) {
-                        safeStart = runStart;
-                        safeEnd = k;
-                    }
-                }
-                else {
-                    runStart = -1;
-                }
-                if (uses && ret > lateRet && prediction_policy::orbLateSave(now, ret, farHorizon,
-                        buf.lateCrash > 0 ? st(buf.lateCrash) : 0, st(ORB_RETIME_MARGIN))) {
-                    lateK = k;
-                    lateRet = ret;
-                }
-            }
-            if (safeStart >= 0) {
-                found = (safeStart + safeEnd) / 2;
-                *landed = farHorizon;
-                buf.orbWasTiming = false;
-            }
-            else if (lateK > 0 && now < farHorizon) {
-                // v2.95: best effort, only when the click you made is itself a death - this
-                // timing is the orb's click and it pushes the crash plainly further out. A
-                // press that already works is never swapped for one that dies later.
-                found = lateK;
-                *landed = lateRet;
-                buf.orbWasTiming = false;
-                buf.orbWasGround = groundPress;
-            }
-            if (buf.explain) {
-                say("orb ahead at t{} (outside the {}t window): hold the press |{} => {}", touch, window,
-                    trace.empty() ? " (nothing to try)" : trace, found > 0 ? fmt::format("+{}t", found) : std::string("no pick"));
-            }
+        if (buf.explain) {
+            say("orb: touch at t{}, press now {} -> {}t |{} => {}", touch, nowUses ? "uses it" : "misses it", now,
+                trace.empty() ? " (nothing to try)" : trace, found > 0 ? fmt::format("+{}t", found) : std::string("no pick"));
         }
-        buf.orbClick = buf.assumeOrbs;
         return found;
     }
 
@@ -3518,8 +3354,10 @@ namespace {
         // v2.94: ship taps are NEVER spam (that guard passed fast ship inputs straight to the
         // game, which is why ship buffering ate your flicks); v4.6 wave gets a longer streak.
         int streakLimit = prediction_policy::spamStreak(waveSpamRules, SPAM_STREAK);
+        bool bufferOrbPress = prediction_policy::orbSpamExempt(down, touchingOrb, buf.smart && buf.orbAlign && !anyWave,
+            buf.orbQueue && !buf.queue.empty());
         if ((waveSpamRules || (anyUfo && buf.ufoSmart) || (anyBall && buf.ballSmart) || (anySwing && buf.swingSmart)) &&
-            !buf.shipStraight && buf.rapid >= streakLimit &&
+            !bufferOrbPress && !buf.shipStraight && buf.rapid >= streakLimit &&
             !wave_rescue_policy::preserveQueueOnSpam(anyWave, buf.waveV46, buf.queue.empty())) {
             if (buf.explain) {
                 say("pass {}: spam ({} fast inputs in a row, gap < {}t)", down ? "press" : "release", buf.rapid, spamGap);
@@ -3675,32 +3513,35 @@ namespace {
                 // v2.95: the orb path is judged against its own (longer) look-ahead, so the log
                 // and the save bookkeeping use that instead of the setting-sized one.
                 int orbNeed = orbJudged ? orbJudged : horizon;
+                std::string marginNote = buf.orbFragile ? " (fragile)" : "";
                 if (buf.orbWasTiming) {
-                    say("ORB timing +{}t ({:g}f): your click {}t -> {}t{}", k, k * TICK, buf.orbNowRet, orbLanded,
+                    say("ORB timing +{}t ({:g}f): your click {}t -> {}t{}{}", k, k * TICK, buf.orbNowRet, orbLanded,
                         orbLanded >= orbNeed ? std::string(" (clears the look-ahead)")
-                                             : fmt::format(" (your click dies at {}t, this one lives longer but still dies later)", buf.orbNowRet));
+                                             : fmt::format(" (your click dies at {}t, this one lives longer but still dies later)", buf.orbNowRet),
+                        marginNote);
                 }
                 else if (buf.orbWasGround) {
                     // v2.95: distinguish "the jump dies and the orb saves it" from "the orb is
                     // under you, and the click fires it instead of jumping past it".
                     bool jumpDied = buf.orbNowRet < orbNeed;
                     if (jumpDied) {
-                        say("ORB press +{}t ({:g}f): your ground jump dies at {}t, the click now lands in the orb -> {}t", k, k * TICK,
-                            buf.orbNowRet, orbLanded);
+                        say("ORB press +{}t ({:g}f): your ground jump dies at {}t, the click now lands in the orb -> {}t{}", k, k * TICK,
+                            buf.orbNowRet, orbLanded, marginNote);
                     }
                     else {
-                        say("ORB press +{}t ({:g}f): your jump left the orb unclicked, the click now fires it -> {}t", k, k * TICK,
-                            orbLanded);
+                        say("ORB press +{}t ({:g}f): your jump left the orb unclicked, the click now fires it -> {}t{}", k, k * TICK,
+                            orbLanded, marginNote);
                     }
                 }
                 else {
-                    say("ORB press +{}t ({:g}f) -> {}t", k, k * TICK, orbLanded);
+                    say("ORB press +{}t ({:g}f) -> {}t{}", k, k * TICK, orbLanded, marginNote);
                 }
                 if (orbLanded >= orbNeed) {
                     noteSave(layer, k);
                 }
                 decided(layer, p1, p2, dual, k, down, horizon, releaseAfter);
                 buf.shift = k;
+                buf.orbQueue = true;
                 queueInput(k - early, down);
                 return true;
             }
@@ -4207,6 +4048,7 @@ namespace {
         }
 
         if (buf.queue.empty()) {
+            buf.orbQueue = false;
             if (buf.appliedInput != buf.realInput && !buf.autoReleased) {
                 sendButton(layer, buf.realInput);
             }
@@ -4230,6 +4072,7 @@ namespace {
         }
         if (buf.queue.empty()) {
             buf.shift = 0;
+            buf.orbQueue = false;
         }
     }
 }
@@ -4395,6 +4238,9 @@ private:
             mod->setSettingValue<bool>("training-mode", false);
             mod->setSettingValue<bool>("smart-prediction", true);
             mod->setSettingValue<bool>("orb-align", true);
+            mod->setSettingValue<bool>("orb-timing", true);
+            mod->setSettingValue<int64_t>("orb-align-ticks",
+                std::max<int64_t>(orb_buffer_policy::DEFAULT_WINDOW, mod->getSettingValue<int64_t>("orb-align-ticks")));
             mod->setSettingValue<bool>("wave-v46", false);
             mod->setSettingValue<int64_t>("wave-spam-gap", 6);
             mod->setSettingValue<double>("sim-budget-ms", std::max(30.0, mod->getSettingValue<double>("sim-budget-ms")));
@@ -4626,7 +4472,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v2.95 loaded. F3 opens the menu, F6 cycles the stage, F10 shows the path");
+    say("v2.96 loaded. F3 opens the menu, F6 cycles the stage, F10 shows the path");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -5349,6 +5195,9 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             if (buf.firstOrbTick < 0) {
                 buf.firstOrbTick = buf.simTick;
                 buf.firstOrb = ring;
+            }
+            if (buf.firstOrb == ring) {
+                buf.lastFirstOrbTick = buf.simTick;
             }
         }
         GJBaseGameLayer::playerTouchedRing(player, ring);

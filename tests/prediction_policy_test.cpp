@@ -16,6 +16,13 @@ int main() {
     assert(!passOrbPress(true, true, false, false)); // keep pending inputs ordered
     // v2.86 "orb timing": a press inside an orb is re-timed instead of passed through.
     assert(!passOrbPress(true, true, true, true));
+    assert(orbSpamExempt(true, true, true)); // rapid orb chains still get predicted
+    assert(!orbSpamExempt(false, true, true));
+    assert(!orbSpamExempt(true, false, true));
+    assert(!orbSpamExempt(true, true, false)); // respect disabled alignment / smart prediction
+    assert(orbSpamExempt(false, false, true, true)); // a quick release preserves the queued orb press
+    assert(orbSpamExempt(true, false, true, true));  // follow-up presses preserve the same rhythm
+    assert(orbSpamExempt(false, false, false, true)); // finish an existing sequence even if settings changed
     int orb1 = 1, orb2 = 2;
     assert(sameOrb(&orb1, &orb1));
     assert(!sameOrb(&orb1, &orb2));
@@ -94,5 +101,7 @@ int main2() {
     assert(orbChainLookahead(142, 1, 24, 260) == 166);
     assert(orbChainLookahead(142, 4, 24, 260) == 238);
     assert(orbChainLookahead(240, 4, 24, 260) == 260);  // capped for big stages
+    assert(orbChainLookahead(300, 4, 24, 260) == 300);  // a cap never shortens the original horizon
+    assert(orbChainLookahead(400, 0, 24, 260) == 400);
     return 0;
 }

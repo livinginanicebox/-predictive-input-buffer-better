@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2081"
 	},
-	"version": "v2.95.0",
+	"version": "v2.96.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -116,14 +116,14 @@
 		"orb-align": {
 			"type": "bool",
 			"name": "Orb alignment",
-			"description": "If an airborne press misses the first orb ahead, hold it until that same orb can be activated. Fully safe timings are preferred, but an orb-activating timing can be used even if no safe path is predicted. A press already touching an orb passes through unchanged, unless 'Orb timing' is on and another tick inside that orb survives longer. Works for every mode except ship and wave. Needs 'Orb / pad / portal prediction'.",
+			"description": "Hold an early press until it can activate the first orb ahead. Fully safe timings are preferred; an orb-activating best-effort timing can still be used when no safe path is predicted. A working click that already activates an orb is left alone; with 'Orb timing' on, unsafe clicks are re-timed inside that same orb. Works in every mode except wave (ship needs 'Ship: buffer inputs'). Needs 'Orb / pad / portal prediction'.",
 			"default": true
 		},
 		"orb-align-ticks": {
 			"type": "int",
 			"name": "Orb alignment: max delay (ticks)",
-			"description": "How early a press may be and still be moved onto the orb - and how far into the orb an already-inside press may be re-timed. Every tick while you pass through the orb is tried and the middle of the safe click window is used, which is what makes frame-perfect orbs much easier. No frame cap. 32 ticks = 8 frames at 60fps, 60 ticks = 15 frames. Bigger values also need a bigger 'Prediction time budget'. v2.94: if there is no orb inside this window, airborne cube / ship presses probe further ahead (up to 120 ticks / the F6 stage) and are held until a tick inside that orb clears the whole look-ahead, so an orb in open air is no longer skipped because nothing above or below it made the press look like a death. v2.95: the search reaches out to the F6 stage's max delay even when that is more than this window, ground presses probe too, and an orb path that only dies to the obstacle behind the orb is still used (best effort) instead of the press going through unsaved.",
-			"default": 32,
+			"description": "Orb-specific delay window: 64 ticks = 16 frames at 60fps (was 32 ticks / 8 frames). Early presses and in-orb re-timing search up to the larger of this window and the F6 stage; ship stays within this window to avoid steering toward far-away orbs. Low latency mode always limits it to 4 ticks. Timings are sampled across the first orb's whole contact span before filling in every tick, so later frame-perfect windows are reached sooner; the middle of the widest verified safe window is preferred. The fragile exit edge is never picked. Existing saved values are kept; the Aggressive preset raises this to at least 64. Bigger windows need a bigger 'Prediction time budget'.",
+			"default": 64,
 			"min": 1,
 			"max": 24000
 		},
@@ -142,7 +142,7 @@
 		"orb-align-ground": {
 			"type": "bool",
 			"name": "Orb alignment: also from the ground",
-			"description": "Off (default): a press made while standing on the ground is a normal jump. v2.93: if that jump is predicted to kill you, the press is held back until the ghost is inside the orb ahead instead - click an orb from a platform to fall or fly somewhere, and the mod no longer turns that click into a jump into whatever is in front of you (it only does this when the click actually fires the orb; a jump that works is never changed). On: ground presses are always tried against an orb first, even when the jump would be fine.",
+			"description": "Off (default): leave an ordinary ground jump alone when it works, unless the orb is already on you or within a frame. If that jump is predicted to kill you, try holding the press until it actually activates the first orb ahead instead. On: try ground presses against the orb even when the jump would be fine. Queued inputs always keep their order.",
 			"default": false
 		},
 		"full-ghost-state": {
@@ -202,7 +202,7 @@
 		"orb-timing": {
 			"type": "bool",
 			"name": "Orb timing",
-			"description": "For frame-perfect orbs, retry timings while passing through the same orb. v2.94: covers ship orb clicks too. A press made while already inside an orb counts as safe only if it also survives with you half a tick ahead of and behind (see 'Robust saves'). Otherwise every tick of the pass through the same orb is tried: a tick that clears the look-ahead wins, and when your click does not clear it any tick that lives clearly longer is used as well. An early press in front of an orb that has nothing above or below it is still held onto the orb (the orb path has to live past the late-crash line), instead of being applied where it misses the orb - that was the \"some orbs are just skipped\" case. It never picks the last tick you are still touching the orb on. Needs 'Orb alignment' and 'Orb / pad / portal prediction'. v2.95: the orb pass is judged over a longer look-ahead (the setting plus one extra well-spaced orb per orb in the pass, capped), so an orb chain whose crash sits just past the old end is buffered instead of reading 'safe now'.",
+			"description": "Retry unsafe orb clicks at other timings inside the SAME orb. The search samples across the pass before filling in individual ticks, and prefers the middle of the widest verified safe click window. A timing that clears the longer orb look-ahead wins; if your click dies, a longer-living timing can still be used as best effort. The full orb look-ahead now keeps running after landing instead of calling the path safe early. With 'Robust saves', early alignment and learned timings also get the half-tick-ahead / behind checks when budget remains. A failed margin check is marked 'fragile' if no sturdier timing is found. The exit edge is never used, and working ship clicks keep their timing. Needs 'Orb alignment' and 'Orb / pad / portal prediction'.",
 			"default": true
 		},
 		"cube-late-crash": {
@@ -222,7 +222,7 @@
 		"robust-saves": {
 			"type": "bool",
 			"name": "Robust saves",
-			"description": "Before a save is used, it is also tested with you slightly ahead of and behind your real position (about half a tick). Saves that only work at the exact spot are swapped for a nearby delay that survives all three, if there is one. v2.90: the same test now also decides whether an input is 'safe as it is' - before, a click that only survived at the exact predicted spot was passed through as safe and then killed you for real. If your click only works at the exact spot the search runs. v2.95: when that save is not perfectly robust either it is used (logged as '(fragile)') instead of handing the click the prediction already knows dies for real back to the game - that was the 'nothing beats my click' pass-through. Costs a few extra predictions per click, not per normal click when nothing is borderline.",
+			"description": "Before a save is used, it is also tested with you slightly ahead of and behind your real position (about half a tick). Saves that only work at the exact spot are swapped for a nearby delay that survives all three, if there is one. v2.90: the same test now also decides whether an input is 'safe as it is' - before, a click that only survived at the exact predicted spot was passed through as safe and then killed you for real. If your click only works at the exact spot the search runs. v2.95: when that save is not perfectly robust either it is used (logged as '(fragile)') instead of handing the click the prediction already knows dies for real back to the game - that was the 'nothing beats my click' pass-through. Costs a few extra predictions per click, not per normal click when nothing is borderline. v2.96: early orb alignment and learned orb timings get these checks too, with search time reserved for checking nearby validated alternatives.",
 			"default": true
 		},
 		"ignore-touching-hazards": {

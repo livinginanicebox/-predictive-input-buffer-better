@@ -11,6 +11,12 @@ namespace prediction_policy {
         return down && touchingOrb && queueEmpty && !retimeInOrb;
     }
 
+    // Fast ball / UFO / swing orb chains are intentional inputs, not spam. Once
+    // an orb press is queued, a quick release must not collapse its saved timing.
+    constexpr bool orbSpamExempt(bool down, bool touchingOrb, bool predictionEnabled, bool pendingOrb = false) {
+        return pendingOrb || (down && touchingOrb && predictionEnabled);
+    }
+
     template <typename T>
     constexpr bool sameOrb(T const* target, T const* used) {
         return target && target == used;
@@ -123,7 +129,8 @@ namespace prediction_policy {
     // "safe"; the old setting-sized look-ahead stopped before it, the orb path read safe and the
     // click was passed through unsaved.
     inline int orbChainLookahead(int horizon, int chain, int perOrb, int cap) {
-        return chain > 0 ? std::min(horizon + chain * perOrb, cap) : horizon;
+        // A cap limits the extension, never the caller's original look-ahead.
+        return chain > 0 ? std::max(horizon, std::min(horizon + chain * perOrb, cap)) : horizon;
     }
 
 }
