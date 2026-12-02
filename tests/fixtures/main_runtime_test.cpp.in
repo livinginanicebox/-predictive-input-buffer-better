@@ -553,5 +553,16 @@ int main() {
     reset(); startGuide(); setFrame(7); assert(physical(true));
     layer.m_isPlatformer = true; setFrame(8); changed = tapPhysical(false);
     assert(changed && !*changed && buf.queue.empty() && !replayGuide.cursor.running); ++passed;
+    // Diagnostic/path runs outside the scorer must show the same literal-input
+    // assumptions, not advertise a different hypothetical orb/retap route.
+    reset(); buf.manualRoute = true; buf.retapAt = 2;
+    scenario.autoOrbWouldSave = true; scenario.requirePressBy = 20;
+    SimEnd literalEnd;
+    int literalRet = simulate(&layer, &real1, nullptr, false, 0, true, 100, 12, 100, &literalEnd);
+    assert(literalRet == 20 && !manualRoutePrediction && buf.orbClick && buf.retapAt == 2);
+    assert(ghostEvents == (std::vector<std::pair<int,bool>>{{0,true}})); ++passed;
+    reset(); buf.manualRoute = true; real1.m_isDart = true;
+    simulate(&layer, &real1, nullptr, false, 0, true, 20, 6, 20, &literalEnd);
+    assert(ghostEvents == (std::vector<std::pair<int,bool>>{{0,true},{6,false}})); ++passed; // continuous wave scoring is not replaced by tap-route rules
     std::cout << "main runtime regressions: " << passed << " scenarios passed\n";
 }

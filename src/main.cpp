@@ -1782,15 +1782,17 @@ namespace {
 
         auto guidedRun = guidePrediction; // each candidate starts at the SAME future input
         auto manualRun = manualRoutePrediction;
-        struct GuideSimGuard {
+        bool literalInput = guidedRun.has_value() || manualRun.has_value() ||
+            (buf.manualRoute && manual_route_policy::tapModes(p1, p2, dual));
+        struct LiteralInputGuard {
             bool orb = buf.orbClick;
             int retap = buf.retapAt;
-            explicit GuideSimGuard(bool guided) {
-                if (guided) { buf.orbClick = false; buf.retapAt = -1; }
+            explicit LiteralInputGuard(bool literal) {
+                if (literal) { buf.orbClick = false; buf.retapAt = -1; }
             }
-            ~GuideSimGuard() { buf.orbClick = orb; buf.retapAt = retap; }
-        } guideSimGuard(guidedRun.has_value() || manualRun.has_value());
-        if (guidedRun || manualRun) releaseAfter = -1; // recorded edges / literal hold, not a guessed tap length
+            ~LiteralInputGuard() { buf.orbClick = orb; buf.retapAt = retap; }
+        } literalInputGuard(literalInput);
+        if (literalInput) releaseAfter = -1; // includes manual-route path views, not a guessed tap length
 
         bool second = dual && buf.ghost2 && p2;
         buf.haveRealRect = buf.ignoreTouching;
@@ -1835,7 +1837,7 @@ namespace {
         bool waveRun = p1->m_isDart || (second && p2->m_isDart);
         bool upside1 = buf.ghost1->m_isUpsideDown;
         bool upside2 = second && buf.ghost2->m_isUpsideDown;
-        if (buf.waveV46 && waveRun && delay > 0 && !buf.skipPress && !guidedRun && !manualRun) {
+        if (buf.waveV46 && waveRun && delay > 0 && !buf.skipPress && !literalInput) {
             pressGhost(buf.ghost1, !down);
             if (second) {
                 pressGhost(buf.ghost2, !down);
