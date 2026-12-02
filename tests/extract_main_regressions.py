@@ -40,6 +40,7 @@ blocks = {
     "QUEUED_INPUT": extract("    struct QueuedInput {", True),
     "REPLAY_GUIDE": extract("    struct ReplayGuide {", True),
     "GUIDE_PREDICTION": extract("    struct GuidePrediction {", True),
+    "MANUAL_PREDICTION": extract("    struct ManualRoutePrediction {", True),
 }
 functions = [
     "    void resetPending() {",
@@ -54,6 +55,10 @@ functions = [
     "    int simulate(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int releaseAfter,\n",
     "    double clickMs() {",
     "    std::optional<bool> interceptReplayGuide(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,\n",
+    "    void queueInput(int ticks, bool down) {",
+    "    std::optional<bool> interceptCorrection(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,\n",
+    "    void manualRouteChanged() {",
+    "    std::optional<bool> interceptManualRoute(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,\n",
     "    void tryAutoRelease(PlayLayer* layer, PlayerObject* p1) {",
     "    bool touchingTargetOrb(PlayerObject* player, GameObject* target) {",
     "    bool staysInTargetOrb(PlayerObject* player, GameObject* target, float stepFraction) {",
@@ -69,6 +74,13 @@ blocks["PRODUCTION_FUNCTIONS"] = "\n\n".join([
 intercept = extract("    bool intercept(GJBaseGameLayer* self, bool down, bool isPlayer1) {")
 assert intercept.index("interceptReplayGuide(") < intercept.index("prediction_policy::passOrbPress(")
 assert intercept.index("interceptReplayGuide(") < intercept.index("rescueQueuedTurn(")
+assert intercept.index("interceptReplayGuide(") < intercept.index("interceptCorrection(")
+assert intercept.index("interceptCorrection(") < intercept.index("interceptManualRoute(")
+assert intercept.index("interceptManualRoute(") < intercept.index("prediction_policy::passOrbPress(")
+assert intercept.index("interceptManualRoute(") < intercept.index("rescueQueuedTurn(")
+assert "bool previouslyHeld = buf.realInput;" in intercept
+assert intercept.index("bool previouslyHeld = buf.realInput;") < intercept.index("buf.realInput = down;")
+assert "buf.releaseShift" not in intercept[intercept.index("if (!buf.queue.empty() && anyWave"):], "A delivered tap must not blindly shift a later physical release"
 assert "rollGap" not in intercept, "A landing must not suppress searching a known-dying route"
 for name, value in blocks.items():
     assert template.count(f"@{name}@") == 1

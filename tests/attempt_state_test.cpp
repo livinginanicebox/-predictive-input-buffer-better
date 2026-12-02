@@ -27,7 +27,7 @@ struct Buffer {
     orb_buffer_policy::PendingActivation<Player> orbPending{&previousOrb, 24, true};
     bool realInput = true, appliedInput = true, held1 = true, held2 = true;
     bool isPlayer1 = false;
-    int sinceInput = 0, rapid = 12;
+    int sinceInput = 0, rapid = 12, correctionQuiet = 24;
     int shipTapStreak = 8;
     bool lastShipTapDown = true, shipStraight = true;
     bool auto1 = true, auto2 = true;
@@ -55,6 +55,7 @@ struct Buffer {
     int pathHoldUntil = 900;
     bool usedThisAttempt = true;
     int restoreDepth = 0;
+    bool manualGroundBlocked = true;
     bool temporaryBypass = true; // a physical hold spans deaths / checkpoint restores
 
     // User settings must not be silently reset to work around the bug.
@@ -68,7 +69,7 @@ int main() {
     attempt_state::reset(b);
     assert(b.queue.empty() && b.shift == 0 && b.releaseShift == 0 && !b.orbQueue && !b.orbPending.active());
     assert(!b.realInput && !b.appliedInput && !b.held1 && !b.held2);
-    assert(b.isPlayer1 && b.sinceInput == 999 && b.rapid == 0);
+    assert(b.isPlayer1 && b.sinceInput == 999 && b.rapid == 0 && b.correctionQuiet == 0 && !b.manualGroundBlocked);
     assert(b.shipTapStreak == 0 && !b.shipStraight && !b.lastShipTapDown);
     assert(!b.autoReleased && !b.autoDash && !b.auto1 && !b.auto2);
     assert(b.autoAt1 == -1 && b.autoAt2 == -1);

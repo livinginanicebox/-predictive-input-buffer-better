@@ -16,6 +16,8 @@ namespace input_override_policy {
         b.shift = b.releaseShift = 0;
         b.autoReleased = b.autoDash = false;
         b.rapid = b.shipTapStreak = 0;
+        b.correctionQuiet = 0;
+        b.manualGroundBlocked = false;
         b.sinceInput = 999;
         b.shipStraight = false;
         return true;

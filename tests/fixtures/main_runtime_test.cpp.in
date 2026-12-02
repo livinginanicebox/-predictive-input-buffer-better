@@ -7,6 +7,7 @@
 #include "wave_rescue_policy.hpp"
 #include "player_input_state.hpp"
 #include "input_override_policy.hpp"
+#include "manual_route_policy.hpp"
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -77,6 +78,7 @@ struct GameManager {
 @QUEUED_INPUT@
 @REPLAY_GUIDE@
 @GUIDE_PREDICTION@
+@MANUAL_PREDICTION@
 
 struct Buffer {
     PlayerObject* ghost1 = &::ghost1; PlayerObject* ghost2 = &::ghost2;
@@ -98,6 +100,8 @@ struct Buffer {
     bool orbClick = true, assumeOrbs = true, trackMovers = false, sawMover = false, avoidMovers = false, predictMovers = false;
     bool temporaryBypass = false, enabled = true, practiceOnly = false;
     bool realInput = false, appliedInput = false, isPlayer1 = true;
+    bool injecting = false, manualRoute = false, robustSaves = true, manualGroundBlocked = false, explain = false;
+    int restoreDepth = 0, correctionQuiet = 0;
     bool shipBuffer = true, train = false, lowLatency = false, orbAlign = true, orbQueue = false;
     int ticksAll = 64, orbWindow = 64, groundHorizon = 130, sinceInput = 999, shift = 0, releaseShift = 0;
     bool autoRelease = false, robotAutoRelease = false, dashAutoRelease = false, autoReleased = false, autoDash = false, autoNormalRuns = false;
@@ -108,6 +112,8 @@ struct Buffer {
     orb_buffer_policy::PendingActivation<GameObject> orbPending;
 } buf;
 std::optional<GuidePrediction> guidePrediction;
+std::optional<ManualRoutePrediction> manualRoutePrediction;
+struct { bool active = false; } pending, drift;
 std::chrono::steady_clock::time_point clickStart;
 std::vector<int> movers;
 int restores = 0, saves = 0;
@@ -116,7 +122,7 @@ std::vector<std::pair<int,bool>> ghostEvents;
 struct Scenario {
     int dieAt = -1, portalAt = -1, groundFrom = 8, groundUntil = 10000;
     int holdDiesAt = -1, releaseDiesAt = -1;
-    int mustPressAt = -1, requirePressBy = -1;
+    int mustPressAt = -1, requirePressBy = -1, contactFrom = -1, shiftedDiesAt = -1, moverAt = -1;
     bool shiftedHoldSurvives = false, shiftedReleaseDies = false, autoOrbWouldSave = false;
 } scenario;
 
@@ -138,11 +144,14 @@ void placeMovers(int) {}
 void advanceGhost(PlayerObject* p, float dt) {
     p->position.x += dt;
     p->m_isOnGround = buf.simTick >= scenario.groundFrom && buf.simTick < scenario.groundUntil;
+    if (scenario.contactFrom >= 0 && buf.simTick >= scenario.contactFrom) p->storage.objects.insert(&orb);
 }
 void checkGhost(PlayLayer*, PlayerObject* p, float) {
     bool held = player_input_state::jumpHeld(p);
     if (buf.simTick == scenario.dieAt) buf.ghostDied = true;
     if (buf.simTick == scenario.portalAt) buf.ghostHitPortal = true;
+    if (buf.simTick == scenario.shiftedDiesAt && buf.ghostShiftX != 0.f) buf.ghostDied = true;
+    if (buf.simTick == scenario.moverAt && buf.trackMovers) buf.sawMover = true;
     if (held && buf.simTick == scenario.holdDiesAt && !(scenario.shiftedHoldSurvives && buf.ghostShiftX != 0.f)) buf.ghostDied = true;
     if (!held && buf.simTick == scenario.releaseDiesAt) buf.ghostDied = true;
     if (!held && scenario.shiftedReleaseDies && buf.ghostShiftX != 0.f && buf.simTick == 20) buf.ghostDied = true;
@@ -161,15 +170,22 @@ void clickBudget() {}
 int fullFlyerHorizon() { return 80; }
 int fullWaveHorizon(bool mini) { return mini ? 58 : 73; }
 void noteSave(PlayLayer*, int) { ++saves; }
+void decided(PlayLayer*, PlayerObject*, PlayerObject*, bool, int, bool, int, int) {}
 bool trainInstead(PlayLayer*, int, bool, char const*) { return buf.train; }
 Rect movingRectAfter(GameObject* target, double) { return target->rect; }
 void stopReplayGuide(PlayLayer*, std::string, bool log = true, bool synchronize = true);
 bool staysInTargetOrb(PlayerObject*, GameObject*, float stepFraction = 1.f);
 
+// Windows headers define these obsolete pointer qualifiers as macros.
+#define near
+#define far
 @PRODUCTION_FUNCTIONS@
+#undef near
+#undef far
 
 void reset() {
-    buf = {}; replayGuide = {}; guidePrediction.reset();
+    buf = {}; replayGuide = {}; guidePrediction.reset(); manualRoutePrediction.reset();
+    pending = {}; drift = {};
     real1 = {}; real1.m_touchingRings = &real1.storage;
     real2 = {}; real2.m_touchingRings = &real2.storage;
     ghost1 = {}; ghost1.m_touchingRings = &ghost1.storage;
@@ -194,6 +210,18 @@ bool physical(bool down, float mid = 0.f) {
     if (intercepted && !*intercepted) sendButton(&layer, down);
     buf.firstStep = 1.f;
     return intercepted.value_or(false);
+}
+// Mirrors production dispatch ordering, but leaves the legacy search unmodeled.
+// An empty result means that search would handle the edge; false means pass now.
+std::optional<bool> tapPhysical(bool down, bool dual = false) {
+    bool previouslyHeld = buf.realInput;
+    buf.realInput = down;
+    clickStart = std::chrono::steady_clock::now();
+    auto result = interceptReplayGuide(&layer, &real1, dual ? &real2 : nullptr, dual, down, 0.f, real1.m_isDart, false);
+    if (!result) result = interceptCorrection(&layer, &real1, dual ? &real2 : nullptr, dual, down, previouslyHeld);
+    if (!result) result = interceptManualRoute(&layer, &real1, dual ? &real2 : nullptr, dual, down, 0);
+    if (result && !*result) sendButton(&layer, down);
+    return result;
 }
 int plainSimulation(int horizon = 130, int delay = 0, bool down = true) {
     SimEnd end;
@@ -343,5 +371,187 @@ int main() {
     assert(physical(true) && buf.queue.size() == 1); ++passed; // recorded input is reachable; later prefix boundary isn't called a full route proof
     reset(); startGuide(); setFrame(7); scenario.autoOrbWouldSave = true; scenario.requirePressBy = 70;
     assert(!physical(true) && buf.queue.empty() && !replayGuide.cursor.running); ++passed; // no imagined orb activation in a guided forecast
+    // A replacement press takes priority over an old, undelivered tap. The old
+    // target's contact deadline must not resurrect it on a later update.
+    reset(); buf.queue = {{8,true},{12,false}}; buf.shift = 8; buf.orbQueue = true;
+    buf.orbPending.arm(&orb, 15); pending.active = drift.active = true;
+    auto correction = tapPhysical(true);
+    assert(correction && !*correction && buf.queue.empty() && !buf.orbQueue && !buf.orbPending.active());
+    assert(!pending.active && !drift.active && buf.shift == 0 && buf.releaseShift == 0);
+    assert(buf.correctionQuiet == 24 && saves == 0 && buf.simRuns == 0);
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{0,true}}));
+    for (int i = 1; i <= 20; ++i) { setFrame(i); deliverPending(&layer, &real1); }
+    assert(liveEvents.size() == 1 && buf.appliedInput); ++passed;
+
+    // If the old press already fired, one physical release is waiting. Re-arm
+    // the fresh press now, but do not replay older queued press/release pairs.
+    reset(); buf.appliedInput = true; real1.m_holdingButtons[1] = true;
+    buf.queue = {{8,false},{10,true},{12,false}}; buf.shift = buf.releaseShift = 8;
+    correction = tapPhysical(true);
+    assert(correction && !*correction && buf.queue.empty());
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{0,false},{0,true}}));
+    setFrame(20); deliverPending(&layer, &real1); assert(liveEvents.size() == 2); ++passed;
+
+    reset(); buf.realInput = true; buf.queue = {{8,true},{12,false}};
+    assert(!tapPhysical(true) && buf.queue.size() == 2 && liveEvents.empty()); ++passed; // repeated down isn't a new correction
+    reset(); buf.realInput = true; buf.queue = {{8,true}};
+    assert(!tapPhysical(false) && buf.queue.size() == 1 && liveEvents.empty()); ++passed; // a release alone doesn't discard its buffered press
+
+    reset(); buf.queue = {{8,true},{12,false}};
+    assert(tapPhysical(true).has_value());
+    setFrame(1); assert(tapPhysical(false).has_value());
+    setFrame(2); assert(tapPhysical(true).has_value());
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{0,true},{1,false},{2,true}}));
+    assert(buf.queue.empty() && buf.correctionQuiet == 24 && buf.simRuns == 0);
+    for (int i = 3; i <= 26; ++i) { setFrame(i); deliverPending(&layer, &real1); }
+    assert(buf.correctionQuiet == 0);
+    assert(tapPhysical(false).has_value());
+    assert(!tapPhysical(true)); ++passed; // ordinary buffering resumes after a quiet interval
+
+    reset(); buf.realInput = buf.appliedInput = true; real1.m_holdingButtons[1] = true; buf.releaseShift = 20;
+    auto release = tapPhysical(false);
+    assert(release && !*release && buf.queue.empty() && buf.releaseShift == 0);
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{0,false}})); ++passed; // no inherited release delay after a delivered discrete press
+
+    for (bool PlayerObject::* steering : {&PlayerObject::m_isDart, &PlayerObject::m_isShip, &PlayerObject::m_isRobot, &PlayerObject::m_isDashing}) {
+        reset(); real1.*steering = true; buf.queue = {{8,true},{12,false}}; buf.correctionQuiet = 12;
+        assert(!interceptCorrection(&layer, &real1, nullptr, false, true, false));
+        assert(buf.queue.size() == 2 && buf.correctionQuiet == 0 && liveEvents.empty()); ++passed;
+        reset(); real2.*steering = true; buf.queue = {{8,true},{12,false}};
+        assert(!interceptCorrection(&layer, &real1, &real2, true, true, false));
+        assert(buf.queue.size() == 2 && liveEvents.empty()); ++passed;
+    }
+
+    auto prepareManual = [] {
+        reset(); buf.manualRoute = true; real1.m_isOnGround = true;
+        scenario.groundFrom = 0; scenario.holdDiesAt = 3;
+    };
+    prepareManual(); auto manual = tapPhysical(true);
+    assert(manual && *manual && buf.queue.size() == 1 && buf.queue.front().ticksLeft == 4);
+    assert(saves == 1 && liveEvents.empty() && !manualRoutePrediction && buf.orbClick && !buf.rejectPortalSafety);
+    deliverPending(&layer, &real1); // tick zero: first countdown, not delivery yet
+    setFrame(1); manual = tapPhysical(false); // preserve one early press/release pair
+    assert(manual && *manual && buf.queue.size() == 2 && buf.queue.back().ticksLeft == 4);
+    for (int i = 1; i <= 5; ++i) { setFrame(i); deliverPending(&layer, &real1); }
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{4,true},{5,false}})); ++passed;
+
+    prepareManual(); assert(*tapPhysical(true)); deliverPending(&layer, &real1);
+    setFrame(1); assert(*tapPhysical(false));
+    setFrame(2); manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && !buf.orbPending.active());
+    for (int i = 2; i <= 12; ++i) { setFrame(i); deliverPending(&layer, &real1); }
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{2,true}})); ++passed;
+
+    prepareManual(); scenario.holdDiesAt = -1; scenario.shiftedDiesAt = 2;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && buf.simRuns == 1); ++passed; // working input never re-searched for margin
+    prepareManual(); scenario.holdDiesAt = 70;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && buf.simRuns == 1); ++passed; // a distant death isn't authority to change the route
+    prepareManual(); real1.m_isOnGround = false;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && buf.simRuns == 0); ++passed; // no airborne snap to an unknown future orb
+    prepareManual(); real1.storage.objects.insert(&orb);
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && buf.simRuns == 0); ++passed; // real orb choice/timing stays with the player
+
+    prepareManual(); scenario.groundUntil = 3;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && !manualRoutePrediction); ++passed; // cannot "save" the jump by waiting off the ledge
+    prepareManual(); scenario.contactFrom = 3;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty()); ++passed; // cannot replace the ground jump with a different orb
+    prepareManual(); scenario.dieAt = 70;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty()); ++passed; // reject later-death/activation-only fallback
+    prepareManual(); scenario.portalAt = 20;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && !buf.rejectPortalSafety); ++passed;
+    prepareManual(); scenario.shiftedDiesAt = 20;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && buf.ghostShiftX == 0.f); ++passed; // no fragile fallback when robustness is on
+    prepareManual(); buf.avoidMovers = true; scenario.moverAt = 20;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && !buf.trackMovers); ++passed;
+    prepareManual(); buf.budgetMs = -1;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && !manualRoutePrediction && !buf.simulating && buf.orbClick); ++passed;
+    prepareManual(); buf.train = true;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && saves == 0); ++passed;
+    prepareManual(); real2.m_isOnGround = false;
+    manual = tapPhysical(true, true);
+    assert(manual && !*manual && buf.queue.empty() && buf.simRuns == 0); ++passed; // both sides of dual must retain their surface
+    prepareManual(); buf.ticksAll = 3;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty()); ++passed;
+    prepareManual(); buf.lowLatency = true; scenario.holdDiesAt = 5;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty()); ++passed; // effective cap four, not an orb window
+
+    prepareManual(); scenario.holdDiesAt = 70; buf.retapAt = 2;
+    scenario.autoOrbWouldSave = true; scenario.requirePressBy = 60;
+    manual = tapPhysical(true);
+    assert(manual && !*manual && buf.queue.empty() && buf.retapAt == 2 && buf.orbClick);
+    assert(ghostEvents == (std::vector<std::pair<int,bool>>{{0,true}})); ++passed; // literal press, no guessed retap/release/orb save
+
+    reset(); startGuide(); buf.manualRoute = true; setFrame(7);
+    assert(*tapPhysical(true) && buf.queue.front().guideFrame == 10 && replayGuide.cursor.running); ++passed; // an explicitly armed guide still has precedence
+    prepareAuto(); buf.manualRoute = true;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && buf.simRuns == 0); ++passed;
+    prepareAuto(); buf.correctionQuiet = 12;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && buf.simRuns == 0); ++passed;
+
+    reset(); buf.queue = {{8,true},{12,false}}; buf.orbPending.arm(&orb, 15); buf.orbQueue = true;
+    buf.shift = buf.releaseShift = 8; buf.realInput = true; pending.active = drift.active = true;
+    manualRouteChanged();
+    assert(buf.queue.empty() && !buf.orbQueue && !buf.orbPending.active() && !pending.active && !drift.active);
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{0,true}})); ++passed; // policy toggle follows physical hold, not canceled timings
+    reset(); buf.queue = {{8,true},{12,false}};
+    manualRouteChanged(); assert(buf.queue.empty() && liveEvents.empty()); ++passed; // no draining canceled taps
+    reset(); buf.restoreDepth = 1; buf.realInput = true;
+    manualRouteChanged(); assert(liveEvents.empty()); ++passed;
+    // Live delivery revalidates the kind of action, not just its old forecast.
+    // A drifted/changed ground tap cannot reappear from queue-empty resync.
+    prepareManual(); assert(*tapPhysical(true) && buf.queue.front().manualGround);
+    real1.m_isOnGround = false; setFrame(1); deliverPending(&layer, &real1);
+    assert(buf.queue.empty() && buf.manualGroundBlocked && liveEvents.empty() && !buf.appliedInput);
+    for (int i = 2; i <= 20; ++i) { setFrame(i); deliverPending(&layer, &real1); }
+    assert(buf.manualGroundBlocked && liveEvents.empty());
+    assert(*tapPhysical(true) && liveEvents.empty()); // repeated held down cannot revive it
+    setFrame(21); auto fresh = tapPhysical(false);
+    assert(fresh && !*fresh && !buf.manualGroundBlocked);
+    real1.storage.objects.insert(&orb); setFrame(22); fresh = tapPhysical(true);
+    assert(fresh && !*fresh && liveEvents.back() == (std::pair<double,bool>{22,true})); ++passed; // an actual new edge can choose the orb
+
+    prepareManual(); assert(*tapPhysical(true)); real1.storage.objects.insert(&orb);
+    setFrame(1); deliverPending(&layer, &real1);
+    assert(buf.queue.empty() && buf.manualGroundBlocked && liveEvents.empty()); ++passed;
+    prepareManual(); assert(*tapPhysical(true)); assert(*tapPhysical(false));
+    real1.m_isOnGround = false; deliverPending(&layer, &real1);
+    assert(buf.queue.empty() && !buf.manualGroundBlocked && liveEvents.empty()); ++passed; // a released canceled tap never replays
+    prepareManual(); real2.m_isOnGround = true; layer.m_player2 = &real2; layer.m_gameState.m_isDualMode = true;
+    assert(*tapPhysical(true, true)); real2.m_isOnGround = false; deliverPending(&layer, &real1);
+    assert(buf.queue.empty() && buf.manualGroundBlocked && liveEvents.empty()); ++passed;
+    prepareManual(); assert(*tapPhysical(true)); real1.m_isOnGround = false; deliverPending(&layer, &real1);
+    buf.train = true; deliverPending(&layer, &real1);
+    assert(!buf.manualGroundBlocked && liveEvents.size() == 1 && buf.appliedInput); ++passed; // explicit hints-only switch follows physical state
+
+    prepareAuto(); buf.autoReleased = buf.autoDash = true; buf.appliedInput = false;
+    manualRouteChanged();
+    assert(!buf.autoReleased && !buf.autoDash && buf.appliedInput && liveEvents.size() == 1); ++passed;
+    reset(); buf.correctionQuiet = 1; buf.realInput = buf.appliedInput = true;
+    assert(tapPhysical(false).has_value() && buf.correctionQuiet == 24);
+    deliverPending(&layer, &real1); assert(buf.correctionQuiet == 23);
+    assert(tapPhysical(false).has_value() && buf.correctionQuiet == 23); ++passed; // only real edges extend quiet time
+
+    reset(); startGuide(); setFrame(7); assert(physical(true));
+    replayGuide.cursor.suspend("Context changed before update"); buf.manualRoute = true;
+    setFrame(8); auto changed = tapPhysical(false);
+    assert(changed && !*changed && buf.queue.empty() && !buf.manualGroundBlocked);
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{8,false}})); ++passed; // no relative release can join an abandoned absolute queue
+    reset(); startGuide(); setFrame(7); assert(physical(true));
+    layer.m_isPlatformer = true; setFrame(8); changed = tapPhysical(false);
+    assert(changed && !*changed && buf.queue.empty() && !replayGuide.cursor.running); ++passed;
     std::cout << "main runtime regressions: " << passed << " scenarios passed\n";
 }

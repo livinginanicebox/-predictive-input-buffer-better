@@ -9,13 +9,14 @@ struct Input {
     bool down;
 };
 struct Buffer {
+    bool manualGroundBlocked = true;
     bool temporaryBypass = false;
     std::deque<Input> queue = {{8, true}, {12, false}};
     bool orbQueue = true;
     orb_buffer_policy::PendingActivation<int> orbPending;
     int shift = 8, releaseShift = 8;
     bool autoReleased = true, autoDash = true;
-    int rapid = 7, shipTapStreak = 6, sinceInput = 0;
+    int rapid = 7, shipTapStreak = 6, sinceInput = 0, correctionQuiet = 24;
     bool shipStraight = true;
     bool realInput = true, appliedInput = false;
     // Settings and the shown stage must stay exactly as the user left them.
@@ -30,9 +31,9 @@ int main() {
     b.orbPending.arm(&orb, 12);
     assert(setActive(b, true));
     assert(b.temporaryBypass && b.queue.empty() && !b.orbQueue && !b.orbPending.active());
-    assert(b.shift == 0 && b.releaseShift == 0);
+    assert(b.shift == 0 && b.releaseShift == 0 && !b.manualGroundBlocked);
     assert(!b.autoReleased && !b.autoDash && !b.shipStraight);
-    assert(b.rapid == 0 && b.shipTapStreak == 0 && b.sinceInput == 999);
+    assert(b.rapid == 0 && b.shipTapStreak == 0 && b.sinceInput == 999 && b.correctionQuiet == 0);
     assert(b.realInput && !b.appliedInput); // caller can reconcile physical state once
     assert(b.enabled && b.shipBuffer && !b.training && b.stage == 8 && b.customTicks == 57);
     assert(!setActive(b, true)); // key repeat does not keep re-running cleanup

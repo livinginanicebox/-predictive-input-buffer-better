@@ -19,6 +19,8 @@ namespace attempt_state {
         b.isPlayer1 = true;
         b.sinceInput = 999;
         b.rapid = 0;
+        b.correctionQuiet = 0;
+        b.manualGroundBlocked = false;
         b.shipTapStreak = 0;
         b.lastShipTapDown = b.shipStraight = false;
         b.auto1 = b.auto2 = false;

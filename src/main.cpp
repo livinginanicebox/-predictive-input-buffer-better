@@ -1,4 +1,4 @@
-// Click Before Frames v2.101 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.102 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -22,6 +22,7 @@
 #include "wave_rescue_policy.hpp"
 #include "menu_shortcut.hpp"
 #include "input_override_policy.hpp"
+#include "manual_route_policy.hpp"
 #include "player_input_state.hpp"
 #include "player_runtime_state.hpp"
 #include "attempt_state.hpp"
@@ -177,6 +178,7 @@ namespace {
         bool down;
         double guideFrame = -1.0; // absolute replay clock; only matching physical edges get queued
         size_t guideIndex = 0;
+        bool manualGround = false; // discard if live ground/orb contact changes before delivery
     };
 
     struct ObjSnapshot {
@@ -252,7 +254,10 @@ namespace {
         double budgetMs = 6.0;
         bool practiceOnly = true;    // v2.1: only buffer in practice mode
         int groundHorizon = 130;     // v2.1: how far ahead cube/ball/spider predictions look
-        int releaseShift = 0;        // v2.1: delay of the last delivered press, reused for its release
+        int releaseShift = 0;        // outstanding press shift (continuous modes retain their hold rules)
+        int correctionQuiet = 0;     // runtime-only: do not buffer the rest of a manual correction
+        bool manualGroundBlocked = false; // a canceled ground press cannot reappear while still held
+        bool manualRoute = false;    // opt-in: conservative, same-ground tap buffering for memory parts
         int waveHorizon = 65;        // v2.2: how far ahead wave predictions look (mini = 15 less)
         int flyerHorizon = 80;       // v2.81: ship / UFO / swing look-ahead (was fixed at 48t = 12f)
         bool assumeOrbs = true;      // v2.2: the ghost clicks every orb it touches ("calculation mode")
@@ -379,9 +384,17 @@ namespace {
     };
     std::optional<GuidePrediction> guidePrediction; // hidden simulation ONLY, never live playback
 
+    // Only the manual-route scorer installs this scope. It tests a literal press,
+    // not a guessed future tap/retap/orb route, and cannot wait off the surface.
+    struct ManualRoutePrediction {
+        std::chrono::steady_clock::time_point deadline;
+    };
+    std::optional<ManualRoutePrediction> manualRoutePrediction;
+
     void stopReplayGuide(PlayLayer* layer, std::string reason, bool log = true, bool synchronize = true);
     void resetReplayGuideAttempt(PlayLayer* layer);
     void openReplayGuideMenu();
+    void manualRouteChanged();
 
     std::string stageText();
     void invalidateMovingPrediction();
@@ -519,6 +532,8 @@ namespace {
     void resetPending() {
         if (replayGuide.cursor.running) replayGuide.cursor.suspend("Input sequence reset; restart to re-arm");
         buf.queue.clear();
+        buf.correctionQuiet = 0;
+        buf.manualGroundBlocked = false;
         buf.orbQueue = false;
         buf.orbPending.clear();
         buf.shift = 0;
@@ -569,6 +584,9 @@ namespace {
         buf.spamGap = static_cast<int>(mod->getSettingValue<int64_t>("wave-spam-gap"));
         buf.orbAlign = mod->getSettingValue<bool>("orb-align");
         buf.orbTiming = mod->getSettingValue<bool>("orb-timing");
+        bool previousRoute = buf.manualRoute;
+        buf.manualRoute = mod->getSettingValue<bool>("manual-route");
+        if (previousRoute != buf.manualRoute) manualRouteChanged();
         buf.orbAlignGround = mod->getSettingValue<bool>("orb-align-ground");
         buf.fullState = mod->getSettingValue<bool>("full-ghost-state");
         buf.learn = mod->getSettingValue<bool>("level-memory");
@@ -686,6 +704,8 @@ namespace {
         text += fmt::format("auto-release: wave {} robot {} dash {} normal runs {} window {} | movers: avoid {} predict {}\n",
             buf.autoRelease, buf.robotAutoRelease, buf.dashAutoRelease, buf.autoNormalRuns, buf.autoWindow, buf.avoidMovers,
             buf.predictMovers);
+        text += fmt::format("manual route {} | correction quiet {}t | canceled ground hold {}\n",
+            buf.manualRoute, buf.correctionQuiet, buf.manualGroundBlocked);
         text += fmt::format("GDR2: loaded {} armed {} running {} offset {} clock {} | {}\n",
             replayGuide.replay.has_value(), replayGuide.enabled, replayGuide.cursor.running, replayGuide.offset,
             replayGuide.clockMode == replay_guide_policy::ClockMode::PhysicsTicks ? "standard" : "raw",
@@ -756,6 +776,8 @@ namespace {
         buf.menuShortcut.reset();
         buf.temporaryBypass = false;
         buf.rapid = 0;
+        buf.correctionQuiet = 0;
+        manualRoutePrediction.reset();
         buf.autoReleased = false;
         buf.recordPath = nullptr;
         forgetMovingObjects();
@@ -1759,6 +1781,7 @@ namespace {
         buf.runYRange = 0.f;
 
         auto guidedRun = guidePrediction; // each candidate starts at the SAME future input
+        auto manualRun = manualRoutePrediction;
         struct GuideSimGuard {
             bool orb = buf.orbClick;
             int retap = buf.retapAt;
@@ -1766,8 +1789,8 @@ namespace {
                 if (guided) { buf.orbClick = false; buf.retapAt = -1; }
             }
             ~GuideSimGuard() { buf.orbClick = orb; buf.retapAt = retap; }
-        } guideSimGuard(guidedRun.has_value());
-        if (guidedRun) releaseAfter = -1; // use recorded releases, not a guessed tap length
+        } guideSimGuard(guidedRun.has_value() || manualRun.has_value());
+        if (guidedRun || manualRun) releaseAfter = -1; // recorded edges / literal hold, not a guessed tap length
 
         bool second = dual && buf.ghost2 && p2;
         buf.haveRealRect = buf.ignoreTouching;
@@ -1812,7 +1835,7 @@ namespace {
         bool waveRun = p1->m_isDart || (second && p2->m_isDart);
         bool upside1 = buf.ghost1->m_isUpsideDown;
         bool upside2 = second && buf.ghost2->m_isUpsideDown;
-        if (buf.waveV46 && waveRun && delay > 0 && !buf.skipPress && !guidedRun) {
+        if (buf.waveV46 && waveRun && delay > 0 && !buf.skipPress && !guidedRun && !manualRun) {
             pressGhost(buf.ghost1, !down);
             if (second) {
                 pressGhost(buf.ghost2, !down);
@@ -1839,11 +1862,20 @@ namespace {
 
         collectMovers(layer);
         for (; tick < total; ++tick) {
-            if (guidedRun && tick % 16 == 0 && std::chrono::steady_clock::now() > guidedRun->deadline) {
+            if (tick % 16 == 0 && ((guidedRun && std::chrono::steady_clock::now() > guidedRun->deadline) ||
+                    (manualRun && std::chrono::steady_clock::now() > manualRun->deadline))) {
                 aborted = true;
                 break;
             }
             buf.simTick = tick;
+            if (manualRun && tick <= delay &&
+                (!buf.ghost1->m_isOnGround || firstContactOrb(buf.ghost1) ||
+                    (second && (!buf.ghost2->m_isOnGround || firstContactOrb(buf.ghost2))))) {
+                // A ground jump must stay a ground jump. Do not "save" it by
+                // running off a ledge, landing elsewhere, or clicking another orb.
+                aborted = true;
+                break;
+            }
             // v2.26: orb auto-clicks that wait a few ticks into the orb fire here, if the
             // ghost is still inside an orb by then.
             if (buf.autoAt1 >= 0 && tick >= buf.autoAt1) {
@@ -3209,12 +3241,17 @@ namespace {
     // for a convenient same-direction click and never generates an absent release.
     std::optional<bool> interceptReplayGuide(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,
         bool down, float midTick, bool anyWave, bool mini) {
-        if (!replayGuideContext(layer) || !replayGuide.cursor.running) return std::nullopt;
         auto passAndPause = [&](std::string reason) -> std::optional<bool> {
             stopReplayGuide(layer, std::move(reason), true, false);
             buf.appliedInput = down;
             return false;
         };
+        if (!replayGuideContext(layer) || !replayGuide.cursor.running) {
+            // A mode/setting can change between update() and a physical edge.
+            // Never append relative ordinary/correction events to absolute targets.
+            if (hasGuidedQueue()) return passAndPause("Guided delivery context changed");
+            return std::nullopt;
+        }
         if (!replayGuide.clock.ready)
             return passAndPause("Input arrived before the replay clock was verified; restart to re-arm");
         if (!replay_guide_policy::ratesMatch(replayGuide.replay->tps, replayGuide.clock.tps))
@@ -3306,7 +3343,7 @@ namespace {
     // anything in) the normal settings apply.
     constexpr char const* PROFILE_KEYS[] = { "robust-saves", "orb-align", "orb-timing", "level-memory",
         "more-time-death-spots", "ship-buffer", "ufo-smart", "ball-smart", "swing-smart", "cbf-sync", "predict-moving-objects",
-        "training-mode" };
+        "training-mode", "manual-route" };
 
     struct Globals {
         bool have = false;
@@ -3562,6 +3599,153 @@ namespace {
         return true;
     }
 
+    // Ordinary tap corrections must not sit behind an older, unresolved tap.
+    // A release still finishes its first buffered press; the NEXT physical press
+    // takes over. Continuous-control modes and GDR2 keep ordered timing instead.
+    std::optional<bool> interceptCorrection(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,
+        bool down, bool previouslyHeld) {
+        if (buf.manualGroundBlocked) {
+            if (down && previouslyHeld) return true; // not a fresh physical edge
+            buf.manualGroundBlocked = false;
+            if (!down) { buf.appliedInput = false; return false; }
+        }
+        if (!manual_route_policy::tapModes(p1, p2, dual)) {
+            buf.correctionQuiet = 0;
+            return std::nullopt;
+        }
+        if (hasGuidedQueue()) return std::nullopt;
+        bool takesOver = manual_route_policy::supersedesTap(buf.queue, down, previouslyHeld, true);
+        if (takesOver) {
+            auto canceled = buf.queue.size();
+            // This release already came from the player. Deliver only what is
+            // necessary to re-arm the NEW press, never drain/replay canceled taps.
+            bool rearm = buf.appliedInput;
+            resetPending();
+            pending = {};
+            drift.active = false;
+            buf.autoReleased = buf.autoDash = false;
+            buf.rapid = 0;
+            buf.sinceInput = 0;
+            buf.correctionQuiet = st(manual_route_policy::CORRECTION_QUIET);
+            if (rearm) sendButton(layer, false);
+            say("manual correction: canceled {} pending edge(s); new press passed now", canceled);
+        }
+        if (buf.correctionQuiet > 0) {
+            if (down != previouslyHeld) buf.correctionQuiet = st(manual_route_policy::CORRECTION_QUIET);
+            buf.appliedInput = down;
+            return false;
+        }
+        if (!down && buf.queue.empty()) {
+            // Once a discrete press has FIRED, its old delay must not keep the
+            // player holding through an unwanted extra orb/ground activation.
+            buf.releaseShift = 0;
+            buf.appliedInput = false;
+            return false;
+        }
+        return std::nullopt;
+    }
+
+    void manualRouteChanged() {
+        // Changing route policy cannot leave an older policy's delay in flight.
+        // Initial/restoring layers still install their own buttons themselves.
+        resetPending();
+        buf.autoReleased = buf.autoDash = false;
+        buf.rapid = buf.shipTapStreak = 0;
+        buf.shipStraight = false;
+        buf.sinceInput = 999;
+        pending = {};
+        drift.active = false;
+        auto* manager = GameManager::get();
+        auto* layer = manager ? manager->m_playLayer : nullptr;
+        if (buf.restoreDepth == 0 && !buf.simulating && !buf.injecting && layer && layer->m_player1 &&
+            !layer->m_player1->m_isDead && buf.appliedInput != buf.realInput)
+            sendButton(layer, buf.realInput);
+    }
+
+    // Opt-in route protection for discrete tap modes. Without a route recording,
+    // an off-orb/airborne click does not identify which future orb to use. Leave
+    // it alone. Only an imminently dying ground press may be delayed, and only
+    // while both players stay on the ground until that same press can fire.
+    std::optional<bool> interceptManualRoute(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,
+        bool down, int early) {
+        if (!buf.manualRoute || !manual_route_policy::tapModes(p1, p2, dual)) return std::nullopt;
+        auto pass = [&]() -> std::optional<bool> {
+            if (buf.explain) say("pass {}: memory-route priority keeps physical timing", down ? "press" : "release");
+            buf.appliedInput = down;
+            return false;
+        };
+        if (!buf.queue.empty()) {
+            // Preserve one early tap's release. A subsequent press is handled by
+            // interceptCorrection before it can reach this queueing path.
+            if (buf.queue.back().down != down)
+                queueInput(std::max({0, buf.shift - early, buf.queue.back().ticksLeft}), down);
+            return true;
+        }
+        buf.releaseShift = 0;
+        if (!down || buf.appliedInput || !p1->m_isOnGround || p1->m_controlsDisabled || firstContactOrb(p1) ||
+            (dual && (!p2->m_isOnGround || p2->m_controlsDisabled || firstContactOrb(p2)))) return pass();
+        int cap = st(buf.ticksAll);
+        if (buf.lowLatency) cap = std::min(cap, st(4));
+        if (cap <= 0 || !buf.ghost1 || (dual && !buf.ghost2)) return pass();
+        int horizon = st(std::clamp(buf.groundHorizon, 48, 240)) + st(LOOKAHEAD_TAIL);
+        PortalSafetyGuard portalGuard;
+        struct PredictionScope {
+            std::optional<ManualRoutePrediction> previous = manualRoutePrediction;
+            bool skip = buf.skipPress, track = buf.trackMovers;
+            float shift = buf.ghostShiftX;
+            ~PredictionScope() {
+                manualRoutePrediction = previous;
+                buf.skipPress = skip; buf.trackMovers = track; buf.ghostShiftX = shift;
+            }
+        } scope;
+        manualRoutePrediction = ManualRoutePrediction { clickStart +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(buf.budgetMs)) };
+        buf.skipPress = false;
+        buf.trackMovers = buf.avoidMovers || buf.predictMovers;
+        buf.sawMover = false;
+        SimEnd end;
+        int base = simulate(layer, p1, p2, dual, 0, true, horizon, -1, horizon, &end);
+        // A later death may need another intentional click, not a different route.
+        // Nominally surviving inputs are NEVER re-searched for a larger margin.
+        if (!buf.ghostDied || buf.ghostHitPortal || end == SimEnd::StopSearch ||
+            base > st(manual_route_policy::IMMINENT_DANGER)) return pass();
+        float shift = std::max(0.3f, 0.5f * (311.58f / 240.f) * (std::abs(p1->m_playerSpeed) / 0.9f));
+        int saved = 0;
+        for (int k = 1; k <= cap && clickMs() < buf.budgetMs; ++k) {
+            int ret = simulate(layer, p1, p2, dual, k, true, horizon, -1, horizon, &end);
+            if (end == SimEnd::StopSearch) break;
+            if (ret < horizon || buf.ghostDied || buf.ghostHitPortal) continue;
+            bool accepted = true;
+            if (buf.robustSaves) {
+                for (float off : {shift, -shift}) {
+                    if (clickMs() >= buf.budgetMs) { accepted = false; break; }
+                    buf.ghostShiftX = off;
+                    int marginRet = simulate(layer, p1, p2, dual, k, true, horizon, -1, horizon, &end);
+                    buf.ghostShiftX = scope.shift;
+                    if (marginRet < horizon || buf.ghostDied || buf.ghostHitPortal || end == SimEnd::StopSearch) {
+                        accepted = false;
+                        break;
+                    }
+                }
+            }
+            if (accepted && clickMs() < buf.budgetMs && !(buf.avoidMovers && buf.sawMover)) {
+                saved = k;
+                break;
+            }
+        }
+        if (saved == 0) return pass(); // no activation-only, late-death or fragile fallback
+        if (trainInstead(layer, saved, true, "manual route")) return pass();
+        noteSave(layer, saved);
+        say("MANUAL ROUTE ground press +{}t: {}->{}t, no future clicks assumed", saved, base, horizon);
+        decided(layer, p1, p2, dual, saved, true, horizon, -1);
+        buf.shift = saved;
+        buf.orbQueue = false;
+        buf.orbPending.clear();
+        queueInput(saved - early, true);
+        buf.queue.back().manualGround = true;
+        return true;
+    }
+
     void setTemporaryBypass(PlayLayer* layer, bool active, bool synchronize = true) {
         if (!input_override_policy::setActive(buf, active)) {
             return;
@@ -3598,6 +3782,7 @@ namespace {
         // and a missed key-up / focus loss must never leave the override latched.
         setTemporaryBypass(layer, bypassKeyDown(), false);
         buf.isPlayer1 = isPlayer1;
+        bool previouslyHeld = buf.realInput;
         buf.realInput = down;
         buf.shipStraight = false;
         if (buf.temporaryBypass) {
@@ -3658,6 +3843,11 @@ namespace {
         bool guideMini = (p1->m_isDart && p1->m_vehicleSize < 1.f) || (p2 && p2->m_isDart && p2->m_vehicleSize < 1.f);
         if (auto guided = interceptReplayGuide(layer, p1, p2, dual, down, midTick, guideWave, guideMini))
             return *guided;
+
+        if (auto correction = interceptCorrection(layer, p1, p2, dual, down, previouslyHeld))
+            return *correction;
+        if (auto manual = interceptManualRoute(layer, p1, p2, dual, down, early))
+            return *manual;
 
         if (down && buf.queue.empty()) {
             buf.releaseShift = 0;
@@ -3793,32 +3983,6 @@ namespace {
             // low latency: a new press isn't shifted, it goes right after what's already queued
             queueInput(buf.lowLatency && down ? after : std::max(buf.shift - early, after), down);
             return true;
-        }
-
-        // Releases only matter for wave and robot.
-        if (!p1Wave) {
-            bool robot = p1->m_isRobot;
-            bool wave2 = false;
-            if (p2 && !robot) {
-                wave2 = p2->m_isDart;
-                if (!wave2) {
-                    robot = p2->m_isRobot;
-                }
-            }
-            // v2.16: letting go ends a dash, so dash releases are predicted like robot ones.
-            bool dashing = p1->m_isDashing || (p2 && p2->m_isDashing);
-            if (!wave2 && !down && !robot && !dashing && !anyShip) {
-                if (buf.releaseShift > 0) {
-                    // the press was delayed, so its release is delayed by the same amount:
-                    // the hold length the ghost was tested with is the one the game gets
-                    buf.shift = buf.releaseShift;
-                    buf.releaseShift = 0;
-                    queueInput(buf.shift, false);
-                    return true;
-                }
-                buf.appliedInput = false;
-                return false;
-            }
         }
 
         bool anyFlyer = isFlying(p1) || (p2 && isFlying(p2));  // wave / ufo / swing
@@ -4321,7 +4485,7 @@ namespace {
     // Auto-release is opt-in, and much stricter than delaying a physical edge.
     // Never replace a hold just because releasing postpones the same death.
     void tryAutoRelease(PlayLayer* layer, PlayerObject* p1) {
-        if (buf.temporaryBypass || buf.train || replayGuide.enabled ||
+        if (buf.temporaryBypass || buf.train || buf.manualRoute || buf.correctionQuiet > 0 || replayGuide.enabled ||
             (!buf.autoRelease && !buf.robotAutoRelease && !buf.dashAutoRelease) ||
             buf.autoReleased || layer->m_isPlatformer || (buf.practiceOnly && !layer->m_isPracticeMode)) return;
         if (!layer->m_isPracticeMode && !buf.autoNormalRuns) return;
@@ -4410,15 +4574,21 @@ namespace {
         if (buf.sinceInput <= 998) {
             ++buf.sinceInput;
         }
+        if (buf.correctionQuiet > 0) --buf.correctionQuiet;
         if (buf.train) {
             // Switching to hints-only also cancels a delay/automatic release
             // already in flight. A guide with no pending real input can still
             // provide hints; do not suspend that cursor every training tick.
             if (!buf.queue.empty() || buf.autoReleased || buf.autoDash) resetPending();
             buf.autoReleased = buf.autoDash = false;
+            buf.manualGroundBlocked = false;
             if (!player->m_isDead && buf.appliedInput != buf.realInput) sendButton(layer, buf.realInput);
             sweepGhostLayer();
             return;
+        }
+        if (buf.manualGroundBlocked) {
+            if (buf.realInput) { sweepGhostLayer(); return; }
+            buf.manualGroundBlocked = false;
         }
         if (hasGuidedQueue()) {
             if (!replayGuideContext(layer) || !replayGuide.cursor.running || !replayGuide.clock.ready ||
@@ -4463,6 +4633,19 @@ namespace {
             return;
         }
 
+        if (buf.queue.front().manualGround &&
+            (player->m_isDead || !player->m_isOnGround || player->m_controlsDisabled || firstContactOrb(player) ||
+                (dual && (!layer->m_player2->m_isOnGround || layer->m_player2->m_controlsDisabled || firstContactOrb(layer->m_player2))))) {
+            resetPending();
+            pending = {};
+            drift.active = false;
+            // Do not turn this canceled ground jump into a fresh press on a
+            // different orb through the queue-empty physical-state synchronizer.
+            buf.manualGroundBlocked = buf.realInput;
+            say("manual route: canceled ground tap after live ground/orb contact changed; release and press again");
+            sweepGhostLayer();
+            return;
+        }
         if (buf.orbPending.active() && buf.queue.front().down) {
             auto* target = buf.orbPending.target;
             auto* second = dual ? layer->m_player2 : nullptr;
@@ -4510,6 +4693,7 @@ namespace {
         replayGuide.clock.reset();
         replayGuide.checkpointRestore = false;
         guidePrediction.reset();
+        manualRoutePrediction.reset();
         attempt_state::reset(buf);
         forgetPress();
         tapHold = {};
@@ -4817,6 +5001,7 @@ class BufferMenu : public geode::Popup {
         { "robust-saves", "Robust saves" },
         { "orb-align", "Orb alignment" },
         { "orb-timing", "Orb timing" },
+        { "manual-route", "Memory-route priority" },
         { "level-memory", "Level memory" },
         { "more-time-death-spots", "More time (death spots)" },
         { "ship-buffer", "Ship buffering" },
@@ -5092,7 +5277,7 @@ protected:
 
         // Dedicated in-mod picker/manager, in the unused right-column rows.
         m_buttonMenu->addChildAtPosition(textButton("GDR2 guide", menu_selector(BufferMenu::onGdr2), 0.5f), Anchor::Bottom,
-            { 92.f, 118.f });
+            { 92.f, 110.f });
 
         // status + shortcuts
         m_status = CCLabelBMFont::create("", "chatFont.fnt");

@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"version": "v2.101.0",
+	"version": "v2.102.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -88,7 +88,7 @@
 		"wave-auto-release": {
 			"type": "bool",
 			"name": "Wave auto-release",
-			"description": "Opt-in: release a physical wave hold only for a witnessed imminent collision when releasing survives the entire lookahead, including small ahead/behind position checks. A route that merely dies later, needs imagined orb clicks, or reaches an unsupported portal is rejected. Disabled in training and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
+			"description": "Opt-in: release a physical wave hold only for a witnessed imminent collision when releasing survives the entire lookahead, including small ahead/behind position checks. A route that merely dies later, needs imagined orb clicks, or reaches an unsupported portal is rejected. Disabled in training, with Memory-route priority and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
 			"default": false
 		},
 		"auto-release-window": {
@@ -142,7 +142,7 @@
 		"orb-align-ground": {
 			"type": "bool",
 			"name": "Orb alignment: also from the ground",
-			"description": "Off (default): leave an ordinary ground jump alone when it works, unless the orb is already on you or within a frame. If that jump is predicted to kill you, try holding the press until it actually activates the first orb ahead instead. On: try ground presses against the orb even when the jump would be fine. Queued inputs always keep their order.",
+			"description": "Off (default): leave an ordinary ground jump alone when it works, unless the orb is already on you or within a frame. If that jump is predicted to kill you, try holding the press until it actually activates the first orb ahead instead. On: try ground presses against the orb even when the jump would be fine. A single early press/release pair keeps its order; a new press can supersede an unfinished ordinary tap.",
 			"default": false
 		},
 		"full-ghost-state": {
@@ -160,13 +160,19 @@
 		"robot-auto-release": {
 			"type": "bool",
 			"name": "Robot auto-release",
-			"description": "Opt-in: end a robot hold only if an imminent hold death and a fully surviving release route are confirmed at the current position and slightly ahead/behind. Landing alone is not proof of safety. No longer accepts a release that just postpones death. Disabled in training and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
+			"description": "Opt-in: end a robot hold only if an imminent hold death and a fully surviving release route are confirmed at the current position and slightly ahead/behind. Landing alone is not proof of safety. No longer accepts a release that just postpones death. Disabled in training, with Memory-route priority and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
+			"default": false
+		},
+		"manual-route": {
+			"type": "bool",
+			"name": "Memory-route priority",
+			"description": "Conservative route control for cube / ball / spider / UFO / swing memory parts. Off by default. Leaves on-orb and airborne presses at your timing instead of snapping them to a guessed future orb. Only an imminently dying ground press may be delayed: both players must remain grounded and encounter no orb before that press, and its literal held-input forecast must survive the whole lookahead (with margin checks when Robust saves is on). No guessed future orb clicks, retaps, later-death saves, learned delay hints or more-time detours justify these delays. Live ground/orb contact changes cancel a waiting ground tap without replay while still held; release and press again. This deliberately provides LESS orb assistance; it cannot learn which path a memory section intends. Wave / ship / robot / dash keep their ordinary continuous-input timing rules, but all automatic releases are suppressed while this option is on. An explicitly running GDR2 guide takes precedence and can supply the recorded route. Changing this option cancels pending timing and follows your physical input; restart an armed guide afterward.",
 			"default": false
 		},
 		"level-memory": {
 			"type": "bool",
 			"name": "Level memory (learns from your runs)",
-			"description": "Remembers, per level and per spot, which delays worked, where saves ended in deaths and where you keep dying. Delays that worked before are tried first and rechecked against your current state. Previous deaths never switch buffering off at a position (including start positions and runs from 0%). Orange dots in the path view mark spots where you die a lot. F11 forgets the current level.",
+			"description": "Remembers delay averages, NOT an ordered orb/route sequence. Remembers, per level and per spot, which delays worked, where saves ended in deaths and where you keep dying. Delays that worked before are tried first and rechecked against your current state. Previous deaths never switch buffering off at a position (including start positions and runs from 0%). Orange dots in the path view mark spots where you die a lot. F11 forgets the current level.",
 			"default": true
 		},
 		"auto-release-normal-runs": {
@@ -184,7 +190,7 @@
 		"dash-auto-release": {
 			"type": "bool",
 			"name": "Dash orb auto-release",
-			"description": "Opt-in: release a dash only if holding imminently dies and releasing survives the full lookahead with ahead/behind position checks. No landing, unsupported portal, imagined orb click or longer-but-still-lethal route can justify a release. Disabled in training and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
+			"description": "Opt-in: release a dash only if holding imminently dies and releasing survives the full lookahead with ahead/behind position checks. No landing, unsupported portal, imagined orb click or longer-but-still-lethal route can justify a release. Disabled in training, with Memory-route priority and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
 			"default": false
 		},
 		"perf-log": {
