@@ -16,10 +16,26 @@ jobs:
       - name: Run standalone regression tests
         run: ctest --test-dir build/policy-tests -C Release --output-on-failure
       - name: Build the mod
+        id: mod-build
         uses: geode-sdk/build-geode-mod@main
         with:
           sdk: given
           combine: true
+      - name: Annotate compiler failures
+        if: failure() && steps.mod-build.outcome == 'failure'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path build/CMakeCache.txt)) { exit 0 }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = & cmake --build build --config Release --parallel 2 2>&1
+          $buildExit = $LASTEXITCODE
+          $output | ForEach-Object { Write-Output $_ }
+          $output | Select-String 'fatal error|error:| error [A-Z]+[0-9]+:|FAILED:|CMake Error' |
+            Select-Object -First 40 | ForEach-Object {
+              $message = $_.ToString().Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error::$message"
+            }
+          exit $buildExit
   package:
     name: Package builds
     runs-on: ubuntu-latest
