@@ -2,7 +2,7 @@
 
 ## Compatibility
 
-**v2.99 targets Geometry Dash 2.2091 on Windows and requires Geode 6.1.0 or newer.** It retains the v2.98 reset fixes, adds the five-press menu shortcut and temporary input bypass, and prioritizes orb activation before optional route searches. Older GD 2.2081 / Geode 5 installs should keep v2.96 instead; changing only the manifest is not sufficient because the game bindings and Geode API changed.
+**v2.100 targets Geometry Dash 2.2091 on Windows and requires Geode 6.1.0 or newer.** It adds easing-aware moving-object prediction while retaining the reset/start-position fixes, five-press menu shortcut, silent temporary input bypass and activation-first orb assistance. Older GD 2.2081 / Geode 5 installs should keep v2.96 instead; changing only the manifest is not sufficient because the game bindings and Geode API changed.
 
 Saved settings, learned level memory and run-check recordings keep their existing locations and formats. The GD 2.2091 ghost copies the current press's used-orb IDs and buffered jump state so previous predictions cannot leak their orb state into the next run. Use **Run check** after updating to compare a saved run against the new game version; a successful build is not a guarantee of identical in-game physics.
 
@@ -25,6 +25,16 @@ The ghost now copies the player's current orb contacts before testing the press,
 Queued orb presses retain their target and contact deadline. Real contact is checked on each delivery tick; an impending exit advances the entire queued sequence together so the press does not wait for a later ideal route timing. A verified current activation is passed through immediately if contact would end before the next delivery callback, including the remainder of a CBF mid-tick update. If the orb arrives slightly later than predicted, waiting is bounded by the original contact deadline. Later orbs cannot extend that target's click span, the fragile exit edge is excluded, and rapid ball / UFO / swing presses already touching an orb are not dismissed as spam. Working orb clicks are left alone (with margin checks when enabled); working ship clicks keep their timing. Ordinary ground jumps that work stay jumps unless an orb is already on you / within a frame, or **Orb alignment: also from the ground** is on. Queued inputs keep their order, and a quick release or follow-up press no longer lets the spam guard collapse a saved orb delay.
 
 The effective orb reach is the larger of the orb window and F6 stage; ship stays within the orb window, and low latency mode caps orb delays at 4 ticks. Predictions are not guaranteed: two-player P2 and platformer movement remain unsupported, and prediction budgets and settings still apply. This buffers early clicks; it cannot rewind a click made after leaving an orb.
+
+## Easing styles and moving objects
+
+Enable **Predict moving objects** in the F3 ×5 menu or mod settings; leave **Don't buffer near moving objects** off. The existing opt-in and your saved settings are preserved (prediction remains off by default).
+
+Ordinary active **move triggers** and **rotate triggers around a fixed center** now use GD's own easing evaluator, action time and rate instead of guessing the entire path from the last two velocities. All built-in styles are passed through: linear, ease in/out/in-out, sine, exponential, back, bounce and elastic. Overshoot, reversals and the exact end of a move are retained rather than continuing its last speed forever. Simultaneous ordinary moves add together; a paused/completed action does not keep coasting.
+
+Moving blocks, hazards and orbs are discovered from active target groups and real collision queries, so the first orb-only click can benefit too. Future moved hitboxes can enter from a different collision section. A hazard moving into you later is no longer incorrectly ignored as one you were already touching at the click. Moving-orb contact checks also follow the predicted translation. Each candidate shares a bounded easing cache, sees the correct CBF partial first step, and restores node position, double-precision position and both rotation axes after the run; predictions never advance the real action manager or fire future triggers.
+
+Unsupported/compound motion falls back to a bounded observed-motion model with time-normalized speed, combined curvature/acceleration and independent spin axes. Stops and missing/teleported samples no longer create stale or runaway acceleration. **Not a full future-level simulation:** untriggered triggers, player/camera locks, dynamic/advanced follows, area effects, keyframes, scaling, independently moving pivots and mixed move/orbit transforms still have limitations. Test affected sections in practice; successful builds and standalone tests do not establish in-game physics accuracy.
 
 ## Consistent buffering at start positions and from 0%
 
@@ -126,6 +136,8 @@ The ghost copies the player's gravity and direction for both upright and upside-
 
 - v2.99: the menu requires five distinct F3 presses (no repeat counting or timeout). Tab provides a runtime-only input bypass with no on-screen or log announcement, restores normal operation on release/focus loss, cancels queued delays without replay, and leaves all saved settings unchanged. Orb predictions now copy live contact arrays and touched-ring IDs, check current activation before coasting hazards, recognize non-impulse custom-ring activations and retain a short verified activation if optional long route searches fail or exhaust their budget. Buffered orb presses carry a same-target live-contact guard and deadline; impending exit advances the whole sequence without changing tap lengths. Existing safe-window retiming, stage limits, reset fixes and working ship clicks are preserved.
 
+- v2.100: native easing-aware prediction for active ordinary move and fixed-center rotate commands, including back/elastic overshoot, bounce reversals, custom rates, paused/completed actions and endpoints. Discover moving orbs/obstacles before an ordinary ground search, include predicted colliders entering a different section, and use real starting bounds for the touching-hazard exception. Cache each action timeline across input candidates, respect CBF partial steps and restore independent node/double positions and rotation axes. The fallback now normalizes real sample time, combines turning and speed changes and stops without a stale moving tick. Unsupported compound motion remains best effort; moving-object prediction stays opt-in with saved settings unchanged.
+
 ## Development checks
 
 The policy tests run without Geometry Dash, Windows or the Geode SDK:
@@ -136,4 +148,4 @@ cmake --build build/policy-tests
 ctest --test-dir build/policy-tests --output-on-failure
 ```
 
-These cover the five-press menu sequence, temporary bypass transitions, nested attempt restores, per-player held input and control locks, independent orb contacts, timestep initialization, ghost runtime-state refresh, non-blocking memory hints, orb scan order and budget-limited coverage, live contact deadlines, queued rhythm preservation, verified safe-window selection, low-latency limits and the existing prediction / wave policies. Building and testing the actual mod still requires the Windows Geode SDK and Geometry Dash.
+These cover the five-press menu sequence, temporary bypass transitions, nested attempt restores, per-player held input and control locks, independent orb contacts, timestep initialization, ghost runtime-state refresh, non-blocking memory hints, orb scan order and budget-limited coverage, live contact deadlines, queued rhythm preservation, native-easing callback/command snapshots, overshoot and endpoints, per-command cache bounds, partial-step timing, observed curved/accelerating motion, verified safe-window selection, low-latency limits and the existing prediction / wave policies. Building and testing the actual mod still requires the Windows Geode SDK and Geometry Dash.
