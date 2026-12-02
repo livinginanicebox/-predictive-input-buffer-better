@@ -228,8 +228,8 @@ static void nativeClocks() {
                     float t = static_cast<float>(std::clamp(static_cast<double>(clock) / native.m_duration, 0.0, 1.0));
                     return ease(t, style, native.m_easingRate);
                 };
-                native.m_currentXOffset = share(native.m_moveOffset.x, progress(native.m_deltaTimeInFloat));
-                native.m_currentYOffset = share(native.m_moveOffset.y, progress(native.m_deltaTimeInFloat));
+                native.m_currentXOffset = pending ? 0.0 : share(native.m_moveOffset.x, progress(native.m_deltaTimeInFloat));
+                native.m_currentYOffset = pending ? 0.0 : share(native.m_moveOffset.y, progress(native.m_deltaTimeInFloat));
                 auto before = native;
                 auto command = snapshot(native, ease);
                 assert(command && command->time.elapsed == native.m_deltaTimeInFloat);

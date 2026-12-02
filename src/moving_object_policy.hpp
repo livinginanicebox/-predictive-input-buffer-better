@@ -118,6 +118,12 @@ namespace moving_object_policy {
             if (!time.valid() || !offset.finite() || !applied.finite() ||
                 !std::isfinite(degrees) || !std::isfinite(appliedDegrees)) return false;
             if (time.frozen) return true;
+            if (skipFirstStep && time.elapsed == 0.0) {
+                // Fresh commands have not evaluated even f(0) yet. Some native
+                // exponential curves have a nonzero f(0); their small initial
+                // displacement belongs to the first update, not the real pose.
+                return kind == CommandKind::Move ? applied == Vec{} : appliedDegrees == 0.0;
+            }
             double at = time.value(0.0, ease);
             auto agrees = [](double actual, double expected, double extent) {
                 return std::isfinite(expected) && std::abs(actual - expected) <= 0.002 + std::abs(extent) * 2e-5;
