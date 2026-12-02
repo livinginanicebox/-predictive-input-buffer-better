@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"version": "v2.98.0",
+	"version": "v2.99.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -116,13 +116,13 @@
 		"orb-align": {
 			"type": "bool",
 			"name": "Orb alignment",
-			"description": "Hold an early press until it can activate the first orb ahead. Fully safe timings are preferred; an orb-activating best-effort timing can still be used when no safe path is predicted. A working click that already activates an orb is left alone; with 'Orb timing' on, unsafe clicks are re-timed inside that same orb. Works in every mode except wave (ship needs 'Ship: buffer inputs'). Needs 'Orb / pad / portal prediction'.",
+			"description": "Hold an early press until it can activate the first orb ahead. Activation is verified before optional long route scoring; a future hazard or exhausted search budget cannot discard that activation. Fully safe timings are preferred; otherwise the earliest verified activation is used as best effort. Live contact and a same-target deadline prevent waiting until the orb is already behind the player. A working click that already activates an orb is left alone; with 'Orb timing' on, unsafe clicks are re-timed inside that same orb. Works in every mode except wave (ship needs 'Ship: buffer inputs'). Needs 'Orb / pad / portal prediction'.",
 			"default": true
 		},
 		"orb-align-ticks": {
 			"type": "int",
 			"name": "Orb alignment: max delay (ticks)",
-			"description": "Orb-specific delay window: 64 ticks = 16 frames at 60fps (was 32 ticks / 8 frames). Early presses and in-orb re-timing search up to the larger of this window and the F6 stage; ship stays within this window to avoid steering toward far-away orbs. Low latency mode always limits it to 4 ticks. Timings are sampled across the first orb's whole contact span before filling in every tick, so later frame-perfect windows are reached sooner; the middle of the widest verified safe window is preferred. The fragile exit edge is never picked. Existing saved values are kept; the Aggressive preset raises this to at least 64. Bigger windows need a bigger 'Prediction time budget'.",
+			"description": "Orb-specific delay window: 64 ticks = 16 frames at 60fps (was 32 ticks / 8 frames). Early presses and in-orb re-timing search up to the larger of this window and the F6 stage; ship stays within this window to avoid steering toward far-away orbs. Low latency mode always limits it to 4 ticks. Timings are sampled across the first orb's whole contact span before filling in every tick, so later frame-perfect windows are reached sooner; the middle of the widest verified safe window is preferred. The fragile exit edge is never picked, and queued presses are advanced if real contact is about to end. Existing saved values are kept; the Aggressive preset raises this to at least 64. Bigger windows need a bigger 'Prediction time budget'.",
 			"default": 64,
 			"min": 1,
 			"max": 24000
@@ -196,19 +196,19 @@
 		"ship-buffer": {
 			"type": "bool",
 			"name": "Ship: buffer inputs",
-			"description": "Buffer ship presses and releases, with the same max delay (F6 stage) as every other gamemode. v2.94: ship is the easiest mode to buffer again. Fast ship taps are NEVER treated as spam (that guard used to pass 3 fast taps in a row straight to the game - the flick you buffered never reached the buffer), and a tap that already survives the look-ahead is left exactly where it is instead of being re-searched for a \"safer spot\", so straight-fly feathering keeps its line. The straight-fly band was 48 units (1.6 blocks) - ordinary feather recovery read as wobbly and got retimed, which is what made the ship feel uncontrollable; it is now 90 units (180 mini). Ship orb clicks are buffered like cube ones: an early press is held onto the orb, a click inside an orb is retimed within it, and both need a path that clears the whole look-ahead. A crash still only counts if the opposite input 8 / 16 / 24 ticks before it cannot recover. Repeated alternating feather taps are recognised as straight-flying and never bypassed. Off = ship is never touched.",
+			"description": "Buffer ship presses and releases, with the same max delay (F6 stage) as every other gamemode. v2.94: ship is the easiest mode to buffer again. Fast ship taps are NEVER treated as spam (that guard used to pass 3 fast taps in a row straight to the game - the flick you buffered never reached the buffer), and a tap that already survives the look-ahead is left exactly where it is instead of being re-searched for a \"safer spot\", so straight-fly feathering keeps its line. The straight-fly band was 48 units (1.6 blocks) - ordinary feather recovery read as wobbly and got retimed, which is what made the ship feel uncontrollable; it is now 90 units (180 mini). Ship orb clicks are buffered like cube ones: an early press is held onto the orb and a click inside an orb is retimed within it. Full routes are preferred; verified early activations remain available as best effort when longer forecasts fail, and a live contact deadline prevents waiting past the orb. A crash still only counts if the opposite input 8 / 16 / 24 ticks before it cannot recover. Repeated alternating feather taps are recognised as straight-flying and never bypassed. Off = ship is never touched.",
 			"default": true
 		},
 		"orb-timing": {
 			"type": "bool",
 			"name": "Orb timing",
-			"description": "Retry unsafe orb clicks at other timings inside the SAME orb. The search samples across the pass before filling in individual ticks, and prefers the middle of the widest verified safe click window. A timing that clears the longer orb look-ahead wins; if your click dies, a longer-living timing can still be used as best effort. The full orb look-ahead now keeps running after landing instead of calling the path safe early. With 'Robust saves', early alignment and learned timings also get the half-tick-ahead / behind checks when budget remains. A failed margin check is marked 'fragile' if no sturdier timing is found. The exit edge is never used, and working ship clicks keep their timing. Needs 'Orb alignment' and 'Orb / pad / portal prediction'.",
+			"description": "Retry unsafe orb clicks at other timings inside the SAME orb. The search samples across the pass before filling in individual ticks, and prefers the middle of the widest verified safe click window. A timing that clears the longer orb look-ahead is preferred. Current orb contacts are copied before the ghost presses, so hazards on a no-orb path cannot hide a real activation. Early alignment keeps a verified activation even if every longer forecast finds a later hazard; an already-activating click stays untouched if no better timing is found. A live contact deadline prevents retiming past the orb. The full orb look-ahead now keeps running after landing instead of calling the path safe early. With 'Robust saves', early alignment and learned timings also get the half-tick-ahead / behind checks when budget remains. A failed margin check is marked 'fragile' if no sturdier timing is found. The exit edge is never used, and working ship clicks keep their timing. Needs 'Orb alignment' and 'Orb / pad / portal prediction'.",
 			"default": true
 		},
 		"cube-late-crash": {
 			"type": "int",
 			"name": "Cube: ignore crashes after (ticks)",
-			"description": "If pressing now only crashes long after the jump landed, the crash may be the next obstacle's, not this click's. The search is skipped only when the time between landing and crashing is at least your whole buffer (F6 stage) - then no delay you allow could still be in the air at the crash. With a big / unlimited buffer, very early clicks (jump lands, then runs into the spike you meant to jump) are searched and saved. v2.88: this distance is also the line for best-effort saves - when no delay survives the whole look-ahead, the delay that lives longest is still used if its crash is at least this far away and it buys you at least 3 frames over pressing now (the console shows 'best effort, crash tN'). 90 ticks = about 0.37 s. 0 = always search, and no best-effort saves.",
+			"description": "If pressing now only crashes long after the jump landed, the crash may be the next obstacle's, not this click's. The search is skipped only when the time between landing and crashing is at least your whole buffer (F6 stage) - then no delay you allow could still be in the air at the crash. With a big / unlimited buffer, very early clicks (jump lands, then runs into the spike you meant to jump) are searched and saved. v2.88: this distance is also the line for best-effort saves - when no delay survives the whole look-ahead, the delay that lives longest is still used if its crash is at least this far away and it buys you at least 3 frames over pressing now (the console shows 'best effort, crash tN'). 90 ticks = about 0.37 s. 0 = always search, and no late-crash best-effort saves; verified orb activation intent is still preserved.",
 			"default": 90,
 			"min": 0,
 			"max": 240

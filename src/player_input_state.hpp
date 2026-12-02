@@ -26,6 +26,20 @@ namespace player_input_state {
         return jumpHeld(&ghost);
     }
 
+    // A press can activate a ring BEFORE the next collision check. Starting
+    // with an empty contact list made the ghost miss that activation, then judge
+    // the no-orb path's hazards as if they also blocked the real orb click.
+    template <typename Player>
+    void copyOrbContacts(Player& ghost, Player const& real) {
+        if (!ghost.m_touchingRings || ghost.m_touchingRings == real.m_touchingRings) {
+            return;
+        }
+        ghost.m_touchingRings->removeAllObjects();
+        if (real.m_touchingRings) {
+            ghost.m_touchingRings->addObjectsFromArray(real.m_touchingRings);
+        }
+    }
+
     // GD 2.2091 tracks both buffered input and rings used during the current
     // press. Copy these even with "Full ghost state" off: a reused ghost must
     // neither carry a previous run's orb IDs nor re-use an orb the real player
@@ -49,6 +63,7 @@ namespace player_input_state {
         ghost.m_ringJumpedSincePress = real.m_ringJumpedSincePress;
         ghost.m_usedRingThisStep = real.m_usedRingThisStep;
         ghost.m_usedRings = real.m_usedRings;
+        ghost.m_touchedRings = real.m_touchedRings;
         ghost.m_brokeBlockSincePress = real.m_brokeBlockSincePress;
     }
 }

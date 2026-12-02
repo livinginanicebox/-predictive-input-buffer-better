@@ -108,5 +108,52 @@ int main() {
     assert(widestSafeWindow({ 3, 4, 17, 18 }, 16).first == 17);
     assert(widestSafeWindow({ 1, 2, 3, 32 }, 32).center() == 2); // width still wins
     assert(widestSafeWindow({ 7, 9 }, 8).center() == 7);       // earlier on a final tie
+
+    assert(activated(true, false, false, false, false)); // normal boost / gravity flip
+    assert(activated(false, false, true, false, false)); // custom/toggle ring, no velocity change
+    assert(activated(false, false, false, false, true)); // used this step without a second impulse
+    assert(!activated(false, true, true, true, true));    // already-used ring is not a new activation
+    assert(!activated(false, false, false, false, false)); // GD rejected the press
+
+    int target = 1, other = 2;
+    PendingActivation<int> pending;
+    assert(pending.decide(true, false, 12) == Delivery::KeepTiming);
+    pending.arm(&target, 20);
+    assert(pending.target == &target && pending.remaining == 20);
+    assert(pending.decide(false, false, 10) == Delivery::KeepTiming);
+    assert(pending.decide(true, true, 4) == Delivery::KeepTiming); // retiming still works inside contact
+    assert(pending.decide(true, false, 3) == Delivery::FireNow);  // last real contact beats the ideal route
+    assert(pending.target != &other); // the guard never switches to a later orb
+    pending.clear();
+    assert(!pending.active() && !pending.seenContact && pending.remaining == 0);
+
+    pending.arm(&target, 10);
+    assert(pending.decide(true, true, 5) == Delivery::KeepTiming);
+    assert(pending.decide(false, false, 4) == Delivery::FireNow); // never keep waiting after contact is lost
+    pending.arm(&target, 0);
+    assert(pending.decide(false, false, 4) == Delivery::FireNow); // deadline is a hard upper bound
+    pending.arm(&target, -10);
+    assert(pending.remaining == 0);
+
+    // A slightly late/moving orb can still be clicked on actual contact, but the
+    // wait is bounded even if it never appears. No indefinite "find a route" stall.
+    pending.arm(&target, 3);
+    for (int tick = 0; tick < 3; ++tick) {
+        assert(pending.decide(false, false, 0) == Delivery::WaitForContact);
+        pending.tick();
+    }
+    assert(pending.decide(false, false, 0) == Delivery::FireNow);
+    pending.arm(&target, 3);
+    assert(pending.decide(false, false, 0) == Delivery::WaitForContact);
+    pending.tick();
+    assert(pending.decide(true, true, 0) == Delivery::FireNow);
+
+    struct Input { int ticksLeft; bool down; };
+    std::deque<Input> queued{{6, true}, {9, false}, {13, true}};
+    shiftSequence(queued, -6); // orb would leave before the selected center tick
+    assert(queued[0].ticksLeft == 0 && queued[1].ticksLeft == 3 && queued[2].ticksLeft == 7);
+    assert(queued[0].down && !queued[1].down && queued[2].down);
+    shiftSequence(queued, 1); // a moving orb is not in contact yet
+    assert(queued[0].ticksLeft == 1 && queued[1].ticksLeft == 4 && queued[2].ticksLeft == 8);
     return 0;
 }

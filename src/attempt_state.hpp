@@ -13,6 +13,7 @@ namespace attempt_state {
         b.shift = 0;
         b.releaseShift = 0;
         b.orbQueue = false;
+        b.orbPending.clear();
         b.realInput = b.appliedInput = false;
         b.held1 = b.held2 = false;
         b.isPlayer1 = true;

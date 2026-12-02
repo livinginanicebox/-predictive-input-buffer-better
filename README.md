@@ -2,14 +2,16 @@
 
 ## Compatibility
 
-**v2.98 targets Geometry Dash 2.2091 on Windows and requires Geode 6.1.0 or newer.** It fixes reset/start-position state handling and retains the stronger orb buffering from v2.96. Older GD 2.2081 / Geode 5 installs should keep v2.96 instead; changing only the manifest is not sufficient because the game bindings and Geode API changed.
+**v2.99 targets Geometry Dash 2.2091 on Windows and requires Geode 6.1.0 or newer.** It retains the v2.98 reset fixes, adds the five-press menu shortcut and temporary input bypass, and prioritizes orb activation before optional route searches. Older GD 2.2081 / Geode 5 installs should keep v2.96 instead; changing only the manifest is not sufficient because the game bindings and Geode API changed.
 
 Saved settings, learned level memory and run-check recordings keep their existing locations and formats. The GD 2.2091 ghost copies the current press's used-orb IDs and buffered jump state so previous predictions cannot leak their orb state into the next run. Use **Run check** after updating to compare a saved run against the new game version; a successful build is not a guarantee of identical in-game physics.
 
 ## Keys
-F6 cycle stage | F3 menu | F8 copy the console log | F9 open/close the in-game console | F10 path view | F11 forget this level's memory
+F6 cycle stage | F3 ×5 menu | Tab temporary bypass | F8 copy the console log | F9 open/close the in-game console | F10 path view | F11 forget this level's memory
 
-The buffer menu opens with F3 while in a level (it used to need Alt+F10); there is no pause-menu button. The other keys can be rebound in mod settings. The path view always starts turned off when you launch the game - F10 (or the menu switch) turns it on for the session.
+The buffer menu opens after **five distinct F3 presses** while in a level. Holding F3 or OS key repeat does not count; the sequence resets after opening or leaving the level, with no speed requirement. There is no pause-menu button. The other shortcuts can be rebound in mod settings. The path view always starts turned off when you launch the game - F10 (or the menu switch) turns it on for the session.
+
+**Tab temporarily bypasses the buffer until released**, with no status message, label or log announcement. Pending delays are canceled and the game follows the current physical input; delayed taps do not replay afterward. Prediction, retiming, auto-release and live path prediction are skipped during the bypass. Your stage and saved settings are untouched, including when the buffer was already off. A focus-aware physical-key check prevents a missed key-up from leaving it active.
 
 Practice use only; do not use for verified or leaderboard runs. Auto-input features can act without an on-screen watermark.
 
@@ -18,7 +20,9 @@ New installs start at the 4-frame stage, with a separate **64-tick (16-frame) or
 
 With **Orb alignment** and **Orb timing** on, unsafe clicks are retried inside the same orb. The search now samples across the whole orb pass before filling in individual ticks, so a late frame-perfect timing can be found before the budget runs out on the entry edge. It prefers the middle of the widest **actually tested** safe window; untested gaps are never assumed safe. Early alignment and learned timings also get the half-tick-ahead / behind checks when time remains. The orb look-ahead continues after landing, so hazards just past a landing no longer look safe prematurely.
 
-Alignment targets the first detected orb and can use a best-effort activation when no safe trajectory is predicted. Later orbs cannot extend that target's click span, the fragile exit edge is excluded, and rapid ball / UFO / swing presses already touching an orb are not dismissed as spam. Working orb clicks are left alone (with margin checks when enabled); working ship clicks keep their timing. Ordinary ground jumps that work stay jumps unless an orb is already on you / within a frame, or **Orb alignment: also from the ground** is on. Queued inputs keep their order, and a quick release or follow-up press no longer lets the spam guard collapse a saved orb delay.
+The ghost now copies the player's current orb contacts before testing the press, including with **Full ghost state** off. A short activation check runs before evaluating a current orb's coasting path, and candidate activations are kept before optional long route scoring. Custom/toggle orbs can count as activated through GD's used-ring bookkeeping even without changing velocity. A future hazard or exhausted route-search budget no longer discards a verified early-orb activation; when no full route is found, the earliest tested activation is the fallback. This is best effort, not a claim that the remaining path is safe.
+
+Queued orb presses retain their target and contact deadline. Real contact is checked on each delivery tick; an impending exit advances the entire queued sequence together so the press does not wait for a later ideal route timing. If the orb arrives slightly later than predicted, waiting is bounded by the original contact deadline. Later orbs cannot extend that target's click span, the fragile exit edge is excluded, and rapid ball / UFO / swing presses already touching an orb are not dismissed as spam. Working orb clicks are left alone (with margin checks when enabled); working ship clicks keep their timing. Ordinary ground jumps that work stay jumps unless an orb is already on you / within a frame, or **Orb alignment: also from the ground** is on. Queued inputs keep their order, and a quick release or follow-up press no longer lets the spam guard collapse a saved orb delay.
 
 The effective orb reach is the larger of the orb window and F6 stage; ship stays within the orb window, and low latency mode caps orb delays at 4 ticks. Predictions are not guaranteed: two-player P2 and platformer movement remain unsupported, and prediction budgets and settings still apply. This buffers early clicks; it cannot rewind a click made after leaving an orb.
 
@@ -120,6 +124,8 @@ The ghost copies the player's gravity and direction for both upright and upside-
 
 - v2.98: fix inconsistent buffering at start positions and from 0%. All level-entry, staged-setup, restart-from-start and checkpoint restore paths use one nested-safe runtime reset; held inputs are synchronized after the game finishes restoring them. Pending delays, rapid-input streaks, auto-release flags, moving-object history, hold samples and unfinished learning outcomes cannot leak across attempts. The first real step updates timestep/CBF timing before prediction, and a reset inside an update cannot be mistaken for normal player motion. Ghosts refresh life/control state, per-player held buttons, physics flags, timers and additional slope/landing fields on every simulation, even with full-state copying off. Past failed saves no longer silently bypass ordinary or grounded-orb buffering at particular positions; learned timings are still rechecked. Orb contact-window and safe-window search behavior remains unchanged. Adds regression tests for restoration, input locks, state copying and memory hints, and runs standalone tests in the Windows build workflow.
 
+- v2.99: the menu requires five distinct F3 presses (no repeat counting or timeout). Tab provides a runtime-only input bypass with no on-screen or log announcement, restores normal operation on release/focus loss, cancels queued delays without replay, and leaves all saved settings unchanged. Orb predictions now copy live contact arrays and touched-ring IDs, check current activation before coasting hazards, recognize non-impulse custom-ring activations and retain a short verified activation if optional long route searches fail or exhaust their budget. Buffered orb presses carry a same-target live-contact guard and deadline; impending exit advances the whole sequence without changing tap lengths. Existing safe-window retiming, stage limits, reset fixes and working ship clicks are preserved.
+
 ## Development checks
 
 The policy tests run without Geometry Dash, Windows or the Geode SDK:
@@ -130,4 +136,4 @@ cmake --build build/policy-tests
 ctest --test-dir build/policy-tests --output-on-failure
 ```
 
-These cover nested attempt restores, per-player held input and control locks, timestep initialization, ghost runtime-state refresh, non-blocking memory hints, orb scan order and budget-limited coverage, target contact bounds, verified safe-window selection, low-latency limits and the existing prediction / wave / menu policies. Building and testing the actual mod still requires the Windows Geode SDK and Geometry Dash.
+These cover the five-press menu sequence, temporary bypass transitions, nested attempt restores, per-player held input and control locks, independent orb contacts, timestep initialization, ghost runtime-state refresh, non-blocking memory hints, orb scan order and budget-limited coverage, live contact deadlines, queued rhythm preservation, verified safe-window selection, low-latency limits and the existing prediction / wave policies. Building and testing the actual mod still requires the Windows Geode SDK and Geometry Dash.

@@ -1,4 +1,5 @@
 #include "../src/attempt_state.hpp"
+#include "../src/orb_buffer_policy.hpp"
 #include <cassert>
 #include <deque>
 #include <limits>
@@ -23,6 +24,7 @@ struct Buffer {
     std::deque<QueuedInput> queue = {{20, true}, {23, false}};
     int shift = 20, releaseShift = 20;
     bool orbQueue = true;
+    orb_buffer_policy::PendingActivation<Player> orbPending{&previousOrb, 24, true};
     bool realInput = true, appliedInput = true, held1 = true, held2 = true;
     bool isPlayer1 = false;
     int sinceInput = 0, rapid = 12;
@@ -53,6 +55,7 @@ struct Buffer {
     int pathHoldUntil = 900;
     bool usedThisAttempt = true;
     int restoreDepth = 0;
+    bool temporaryBypass = true; // a physical hold spans deaths / checkpoint restores
 
     // User settings must not be silently reset to work around the bug.
     int stage = 8, ticksAll = 48, orbWindow = 64;
@@ -63,7 +66,7 @@ struct Buffer {
 int main() {
     Buffer b;
     attempt_state::reset(b);
-    assert(b.queue.empty() && b.shift == 0 && b.releaseShift == 0 && !b.orbQueue);
+    assert(b.queue.empty() && b.shift == 0 && b.releaseShift == 0 && !b.orbQueue && !b.orbPending.active());
     assert(!b.realInput && !b.appliedInput && !b.held1 && !b.held2);
     assert(b.isPlayer1 && b.sinceInput == 999 && b.rapid == 0);
     assert(b.shipTapStreak == 0 && !b.shipStraight && !b.lastShipTapDown);
@@ -83,6 +86,7 @@ int main() {
     assert(!b.recordPath && b.pathHoldUntil == 0 && !b.usedThisAttempt);
     assert(b.stage == 8 && b.ticksAll == 48 && b.orbWindow == 64);
     assert(!b.assumeOrbs && b.smart && !b.fullState && b.learn);
+    assert(b.temporaryBypass); // only key release / focus loss ends the override
     Buffer clean = b;
     attempt_state::reset(b);
     assert(b == clean); // idempotent across nested / repeated game reset paths

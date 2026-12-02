@@ -21,6 +21,7 @@ struct Player {
     bool m_ringJumpedSincePress = false;
     bool m_usedRingThisStep = false;
     std::unordered_set<int> m_usedRings;
+    std::unordered_set<int> m_touchedRings;
     bool m_brokeBlockSincePress = false;
 
     bool operator==(Player const&) const = default;
@@ -45,6 +46,7 @@ int main() {
     real.m_ringJumpedSincePress = true;
     real.m_usedRingThisStep = true;
     real.m_usedRings = {12, 34};
+    real.m_touchedRings = {12, 78};
     real.m_brokeBlockSincePress = true;
 
     Player ghost;
@@ -109,4 +111,26 @@ int main() {
     assert(controlled.presses == 2);
     controlled.m_inputsLocked = false;
     assert(player_input_state::applyGhostJump(controlled, true, 1)); // next start has control again
+
+    // Preserve current contacts before tick-zero pushButton; clearing this list
+    // used to simulate the coasting hazards instead of the orb's activated path.
+    struct Contacts {
+        std::unordered_set<int> rings;
+        void removeAllObjects() { rings.clear(); }
+        void addObjectsFromArray(Contacts* other) { rings.insert(other->rings.begin(), other->rings.end()); }
+    } realContacts{{12, 34}}, ghostContacts{{999}}, secondContacts;
+    struct ContactPlayer { Contacts* m_touchingRings; };
+    ContactPlayer contactReal{&realContacts}, contactGhost{&ghostContacts}, contactSecond{&secondContacts};
+    player_input_state::copyOrbContacts(contactGhost, contactReal);
+    player_input_state::copyOrbContacts(contactSecond, contactReal);
+    assert(ghostContacts.rings == realContacts.rings);
+    assert(!ghostContacts.rings.contains(999));
+    ghostContacts.rings.erase(12);
+    assert(realContacts.rings.contains(12) && secondContacts.rings.contains(12)); // no shared mutable container
+    ContactPlayer noContacts{nullptr};
+    player_input_state::copyOrbContacts(contactGhost, noContacts);
+    assert(ghostContacts.rings.empty() && realContacts.rings.size() == 2);
+    player_input_state::copyOrbContacts(noContacts, contactReal); // null target is safe
+    player_input_state::copyOrbContacts(contactReal, contactReal); // never clear the source
+    assert(realContacts.rings.size() == 2);
 }

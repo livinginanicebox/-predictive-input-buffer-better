@@ -1,4 +1,4 @@
-// Click Before Frames v2.98 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.99 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -21,6 +21,7 @@
 #include "orb_buffer_policy.hpp"
 #include "wave_rescue_policy.hpp"
 #include "menu_shortcut.hpp"
+#include "input_override_policy.hpp"
 #include "player_input_state.hpp"
 #include "player_runtime_state.hpp"
 #include "attempt_state.hpp"
@@ -204,6 +205,8 @@ namespace {
         double userBudget = 6.0; // v2.75: the budget from the settings (budgetMs is this click's)
         bool autoBudget = true;  // v2.75: budget follows the frame rate
         int keys[5] = { 0, 0, 0, 0, 0 };  // stage, export, console, path, forget
+        menu_shortcut::PressSequence menuShortcut;
+        bool temporaryBypass = false; // runtime-only, never changes the stage or UI
         std::unordered_set<GameObject*> simDisabled;  // v2.75: objects a toggle orb switched off in this prediction
         std::deque<std::string> logLines;
 
@@ -227,6 +230,7 @@ namespace {
 
         std::deque<QueuedInput> queue;
         bool orbQueue = false; // v2.96: rapid follow-ups must not collapse a saved orb timing
+        orb_buffer_policy::PendingActivation<GameObject> orbPending;
         int shift = 0;  // delay applied to inputs while the queue is active
 
         float tickLength = TICK;
@@ -348,6 +352,16 @@ namespace {
     } buf;
 
     std::string stageText();
+
+    bool gameHasFocus() {
+        DWORD process = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &process);
+        return process == GetCurrentProcessId();
+    }
+
+    bool bypassKeyDown() {
+        return gameHasFocus() && (GetAsyncKeyState(VK_TAB) & 0x8000) != 0;
+    }
 
     // v2.23 unlocked FPS: GD runs round(max(1, frameTime * 240)) physics steps per frame,
     // so only 60 / 120 / 240 FPS give 240 steps a second (144 FPS -> 288, 360 FPS -> 360).
@@ -481,6 +495,7 @@ namespace {
     void resetPending() {
         buf.queue.clear();
         buf.orbQueue = false;
+        buf.orbPending.clear();
         buf.shift = 0;
         buf.releaseShift = 0;
     }
@@ -699,6 +714,8 @@ namespace {
         buf.pathNode = nullptr;
         buf.simulating = false;
         buf.injecting = false;
+        buf.menuShortcut.reset();
+        buf.temporaryBypass = false;
         buf.rapid = 0;
         buf.autoReleased = false;
         buf.recordPath = nullptr;
@@ -805,6 +822,7 @@ namespace {
         // its pushButton() is a no-op or it auto-jumps from hold, and the prediction
         // flips between right and wrong from click to click.
         player_input_state::copy(*ghost, *real);
+        player_input_state::copyOrbContacts(*ghost, *real);
         player_runtime_state::copy(*ghost, *real);
         if (!buf.fullState) {
             return;
@@ -1427,6 +1445,18 @@ namespace {
         }
     }
 
+    RingObject* firstContactOrb(PlayerObject* player) {
+        if (!player || player->m_controlsDisabled || !player->m_touchingRings) {
+            return nullptr;
+        }
+        for (auto* ring : CCArrayExt<RingObject*>(player->m_touchingRings)) {
+            if (ring) {
+                return ring;
+            }
+        }
+        return nullptr;
+    }
+
     enum class SimEnd { Ok, StopSearch };
 
     // Some callers require actual simulated clearance rather than treating an
@@ -1485,6 +1515,16 @@ namespace {
         buf.held2 = second && player_input_state::jumpHeld(p2);
         buf.auto1 = buf.auto2 = false;
         buf.autoAt1 = buf.autoAt2 = -1;
+        // Current contacts exist BEFORE tick zero. The no-press ghost can die
+        // before its next collision check, but that must not hide an orb a real
+        // click can activate right now.
+        auto* currentOrb = firstContactOrb(buf.ghost1);
+        if (!currentOrb && second) currentOrb = firstContactOrb(buf.ghost2);
+        if (currentOrb) {
+            buf.firstOrb = currentOrb;
+            buf.firstOrbTick = buf.lastFirstOrbTick = buf.lastOrbTick = 0;
+            buf.touchedOrb = true;
+        }
 
         // v2.84 ship straight-fly: remember how wide this run's vertical band gets.
         // A recoverable ship path that swings through a huge band is not "straight".
@@ -1907,8 +1947,11 @@ namespace {
     // ticks, then center the widest verified safe window. Later orbs cannot extend
     // this target's contact range, and every candidate obeys the effective reach.
     int alignOrb(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int horizon, int releaseAfter, int learned, int* landed,
-        bool fullOnly, bool preferOrb, bool groundPress, bool& originalOrbUsed, int* judgedWith = nullptr, bool shipAlign = false) {
+        bool fullOnly, bool preferOrb, bool groundPress, bool& originalOrbUsed, int* judgedWith = nullptr, bool shipAlign = false,
+        GameObject** targetOut = nullptr, int* deadlineOut = nullptr) {
         originalOrbUsed = false;
+        if (targetOut) *targetOut = nullptr;
+        if (deadlineOut) *deadlineOut = 0;
         buf.orbWasTiming = false;
         buf.orbWasGround = false;
         buf.orbFragile = false;
@@ -1939,9 +1982,20 @@ namespace {
         if (reach <= 0) {
             return 0;
         }
-        // One full no-press probe. The old far-orb branch was unreachable because
-        // reach already included the stage; repeating that probe only wasted budget.
+        // Check activation FIRST when the player already touches an orb. Hazards
+        // on the coasting path are not evidence against the path after its boost.
         SimEnd end;
+        GameObject* immediateTarget = nullptr;
+        if (firstContactOrb(p1) || (dual && firstContactOrb(p2))) {
+            int activationHorizon = st(2);
+            simulate(layer, p1, p2, dual, 0, true, activationHorizon, releaseAfter, activationHorizon, &end);
+            immediateTarget = buf.usedOrb;
+            if (immediateTarget && !buf.orbTiming) {
+                originalOrbUsed = true;
+                return 0;
+            }
+        }
+        // One no-press probe measures contact, never the safety of the orb path.
         buf.skipPress = true;
         simulate(layer, p1, p2, dual, 0, true, reach + 2, -1, reach + 2, &end);
         buf.skipPress = false;
@@ -1949,7 +2003,8 @@ namespace {
         int lastTouch = buf.lastFirstOrbTick;
         int chainLastTouch = buf.lastOrbTick;
         GameObject* targetOrb = buf.firstOrb;
-        if (!targetOrb || touch < 0 || touch > reach) {
+        if (!targetOrb || touch < 0 || touch > reach || (immediateTarget && targetOrb != immediateTarget)) {
+            originalOrbUsed = immediateTarget != nullptr;
             return 0;
         }
         auto range = orb_buffer_policy::clickRange(touch, lastTouch, reach);
@@ -1965,7 +2020,8 @@ namespace {
             for (float off : { orbShift, -orbShift }) {
                 buf.ghostShiftX = off;
                 SimEnd e;
-                int ret = simulate(layer, p1, p2, dual, k, true, judge, releaseAfter, judge, &e);
+                int checkHorizon = std::min(judge, std::max(st(2), need));
+                int ret = simulate(layer, p1, p2, dual, k, true, checkHorizon, releaseAfter, checkHorizon, &e);
                 buf.ghostShiftX = guard.shift;
                 if (e == SimEnd::StopSearch || ret < need || (sameTarget && !prediction_policy::sameOrb(targetOrb, buf.usedOrb))) {
                     return false;
@@ -2017,7 +2073,7 @@ namespace {
         bool wantOrb = preferOrb || onOrb || buf.orbWasGround;
         int legacyEnd = std::min(range.last, touch + st(6));
         int tried = 0;
-        int guaranteed = std::min(range.last - range.first + 1, st(6) + 2);
+        int guaranteed = std::min(range.last - range.first + 1, 3); // cheap activation probes, not full route searches
         int lastReachable = range.last;
         std::vector<int> safeTicks;
         std::map<int, int> samples; // only actual activations of this target
@@ -2026,29 +2082,41 @@ namespace {
             if (k > lastReachable) {
                 return true;
             }
-            // Preserve the old small minimum pass, but spend it across the orb
-            // rather than only at its entry. Leave time for the margin checks.
             if (tried >= guaranteed && clickMs() > scanBudget) {
                 return false;
             }
             ++tried;
-            int ret = simulate(layer, p1, p2, dual, k, true, judge, releaseAfter, judge, &end);
+            // Keep a verified activation BEFORE looking for an ideal future route.
+            // A hazard many ticks after the boost must not turn an orb press into
+            // a late ordinary jump or a press after the orb has gone behind us.
+            int activationHorizon = st(2);
+            int activatedFor = simulate(layer, p1, p2, dual, k, true, activationHorizon,
+                releaseAfter, activationHorizon, &end);
             bool uses = prediction_policy::sameOrb(targetOrb, buf.usedOrb);
-            if (buf.explain) {
-                trace += fmt::format(" +{}:{}{}", k, ret, uses ? "o" : "-");
-            }
             if (end == SimEnd::StopSearch) {
-                // Samples are not ordered: dying before this late press rules out
-                // later delays, NOT the earlier gaps we have yet to test.
                 lastReachable = std::min(lastReachable, k - 1);
                 return lastReachable >= range.first;
             }
             if (!uses) {
                 return true;
             }
-            samples.emplace(k, ret);
-            if (wantOrb && (ret > fallbackRet || (ret == fallbackRet && k < fallbackK))) {
+            if (wantOrb && (fallbackK == 0 || k < fallbackK)) {
                 fallbackK = k;
+                fallbackRet = activatedFor;
+            }
+            if (clickMs() > scanBudget) {
+                return true; // activation survives budget exhaustion, route search is optional
+            }
+            int ret = simulate(layer, p1, p2, dual, k, true, judge, releaseAfter, judge, &end);
+            uses = prediction_policy::sameOrb(targetOrb, buf.usedOrb);
+            if (buf.explain) {
+                trace += fmt::format(" +{}:{}{}", k, ret, uses ? "o" : "-");
+            }
+            if (!uses || end == SimEnd::StopSearch) {
+                return true;
+            }
+            samples.emplace(k, ret);
+            if (k == fallbackK) {
                 fallbackRet = ret;
             }
             bool full = ret >= judge;
@@ -2072,10 +2140,9 @@ namespace {
             found = safeWindow.center();
             *landed = judge;
         }
-        else if (!retiming && found == 0 && fallbackK > 0 &&
-                 (now < judge || fallbackRet >= st(buf.lateCrash) || fallbackRet >= now)) {
-            // Preserve early orb intent even when only a best-effort activation is
-            // available. A click that already used the orb never takes this fallback.
+        else if (!retiming && found == 0 && fallbackK > 0) {
+            // Activation intent wins even when every long forecast finds a later
+            // hazard. A click which already activates the orb stays untouched.
             found = fallbackK;
             *landed = fallbackRet;
         }
@@ -2140,6 +2207,10 @@ namespace {
         if (buf.explain) {
             say("orb: touch at t{}, press now {} -> {}t |{} => {}", touch, nowUses ? "uses it" : "misses it", now,
                 trace.empty() ? " (nothing to try)" : trace, found > 0 ? fmt::format("+{}t", found) : std::string("no pick"));
+        }
+        if (found > 0) {
+            if (targetOut) *targetOut = targetOrb;
+            if (deadlineOut) *deadlineOut = range.last;
         }
         return found;
     }
@@ -2791,7 +2862,7 @@ namespace {
     // blue = where you go if you do nothing, yellow = where a click right now takes you.
     // After a click, that click's path (red / green) stays up briefly first.
     void livePath(PlayLayer* layer, PlayerObject* p1) {
-        if (!buf.showPath || buf.perfMode || !buf.pathNode || !buf.ghost1 || buf.simulating || p1->m_isDead || layer->m_isPlatformer) {
+        if (buf.temporaryBypass || !buf.showPath || buf.perfMode || !buf.pathNode || !buf.ghost1 || buf.simulating || p1->m_isDead || layer->m_isPlatformer) {
             return;
         }
         if (tickCount < buf.pathHoldUntil || !buf.queue.empty() || tickCount % st(12) != 0) {
@@ -3144,6 +3215,19 @@ namespace {
         return true;
     }
 
+    void setTemporaryBypass(PlayLayer* layer, bool active, bool synchronize = true) {
+        if (!input_override_policy::setActive(buf, active)) {
+            return;
+        }
+        pending = {};
+        forgetPress();
+        drift.active = false;
+        if (synchronize && layer && layer->m_player1 && !layer->m_player1->m_isDead &&
+            buf.appliedInput != buf.realInput) {
+            sendButton(layer, buf.realInput);
+        }
+    }
+
     bool intercept(GJBaseGameLayer* self, bool down, bool isPlayer1) {
         clickStart = std::chrono::steady_clock::now();
         clickBudget();
@@ -3162,9 +3246,16 @@ namespace {
         // In two-player levels P2 is someone else: never simulate P1's input on it.
         bool dual = !twoPlayer && layer->m_gameState.m_isDualMode && layer->m_player2;
 
+        // Also sample here: CBF can deliver a click before the next P1 update,
+        // and a missed key-up / focus loss must never leave the override latched.
+        setTemporaryBypass(layer, bypassKeyDown(), false);
         buf.isPlayer1 = isPlayer1;
         buf.realInput = down;
         buf.shipStraight = false;
+        if (buf.temporaryBypass) {
+            buf.appliedInput = down;
+            return false;
+        }
         if (buf.autoReleased) {
             // the game already let go for you: your real release has nothing left to do
             buf.autoReleased = false;
@@ -3434,8 +3525,10 @@ namespace {
             int orbLanded = 0;
             int orbJudged = 0;  // v2.95: the look-ahead the orb path was actually judged with
             bool originalOrbUsed = false;
+            GameObject* orbTarget = nullptr;
+            int orbDeadline = 0;
             int k = alignOrb(layer, p1, p2, dual, horizon, releaseAfter, memoryDelay(sliceOf(p1)), &orbLanded,
-                fullOnlyAlign, !grounded, grounded, originalOrbUsed, &orbJudged, anyShip);
+                fullOnlyAlign, !grounded, grounded, originalOrbUsed, &orbJudged, anyShip, &orbTarget, &orbDeadline);
             if (originalOrbUsed) {
                 buf.appliedInput = down;
                 return false;
@@ -3478,10 +3571,11 @@ namespace {
                 decided(layer, p1, p2, dual, k, down, horizon, releaseAfter);
                 buf.shift = k;
                 buf.orbQueue = true;
+                buf.orbPending.arm(orbTarget, orbDeadline - early);
                 queueInput(k - early, down);
                 return true;
             }
-            if (orbRetime || buf.orbWasTiming) {
+            if (orbRetime || buf.orbWasTiming || touchingOrb) {
                 // v2.86: no tick inside the orb is a real save over the click you just made, so
                 // the press reaches the game exactly as before (your timing, no safety veto).
                 buf.appliedInput = down;
@@ -3898,7 +3992,8 @@ namespace {
     // letting go now clearly survives longer, let go for you. Your own release later is
     // swallowed, and your next press works as normal.
     void tryAutoRelease(PlayLayer* layer, PlayerObject* p1) {
-        if ((!buf.autoRelease && !buf.robotAutoRelease && !buf.dashAutoRelease) || buf.autoReleased || layer->m_isPlatformer) {
+        if (buf.temporaryBypass || (!buf.autoRelease && !buf.robotAutoRelease && !buf.dashAutoRelease) ||
+            buf.autoReleased || layer->m_isPlatformer) {
             return;
         }
         if (!layer->m_isPracticeMode && !buf.autoNormalRuns) {
@@ -3951,7 +4046,29 @@ namespace {
         say("AUTO release{}: holding dies in {}t, letting go lives {}t", dash ? " (dash)" : (robot ? " (robot)" : ""), hold, release);
     }
 
+    bool touchingTargetOrb(PlayerObject* player, GameObject* target) {
+        return player && !player->m_controlsDisabled && player->m_touchingRings &&
+            player->m_touchingRings->containsObject(target);
+    }
+
+    bool staysInTargetOrb(PlayerObject* player, GameObject* target) {
+        if (!touchingTargetOrb(player, target)) {
+            return false;
+        }
+        auto rect = player->getObjectRect();
+        float dx = (311.58f / 60.f) * (std::abs(player->m_playerSpeed) / 0.9f) * buf.tickLength;
+        if (player->m_isGoingLeft) dx = -dx;
+        float dy = static_cast<float>(player->m_yVelocity * buf.tickLength);
+        if (player->m_isSideways) std::swap(dx, dy);
+        rect.origin.x += dx;
+        rect.origin.y += dy;
+        return rect.intersectsRect(target->getObjectRect());
+    }
+
     void deliverPending(PlayLayer* layer, PlayerObject* player) {
+        if (buf.temporaryBypass) {
+            return;
+        }
         if (buf.sinceInput <= 998) {
             ++buf.sinceInput;
         }
@@ -3977,6 +4094,7 @@ namespace {
 
         if (buf.queue.empty()) {
             buf.orbQueue = false;
+            buf.orbPending.clear();
             if (buf.appliedInput != buf.realInput && !buf.autoReleased) {
                 sendButton(layer, buf.realInput);
             }
@@ -3985,11 +4103,28 @@ namespace {
             return;
         }
 
+        if (buf.orbPending.active() && buf.queue.front().down) {
+            auto* target = buf.orbPending.target;
+            auto* second = dual ? layer->m_player2 : nullptr;
+            bool contact = touchingTargetOrb(player, target) || touchingTargetOrb(second, target);
+            bool stays = staysInTargetOrb(player, target) || staysInTargetOrb(second, target);
+            auto action = buf.orbPending.decide(contact, stays, buf.queue.front().ticksLeft);
+            if (action == orb_buffer_policy::Delivery::FireNow) {
+                int advance = std::max(0, buf.queue.front().ticksLeft);
+                orb_buffer_policy::shiftSequence(buf.queue, -advance);
+                buf.shift = std::max(0, buf.shift - advance);
+            }
+            else if (action == orb_buffer_policy::Delivery::WaitForContact) {
+                orb_buffer_policy::shiftSequence(buf.queue, 1);
+                ++buf.shift;
+            }
+        }
         // Check before decrementing: an input queued with N ticks fires right before
         // physics step N, which is exactly what simulate(delay = N) tested.
         while (!buf.queue.empty() && buf.queue.front().ticksLeft <= 0) {
             bool down = buf.queue.front().down;
             buf.queue.pop_front();
+            if (down) buf.orbPending.clear();
             buf.releaseShift = down ? buf.shift : 0;
             if (down != buf.appliedInput) {
                 sendButton(layer, down);
@@ -3998,9 +4133,11 @@ namespace {
         for (auto& q : buf.queue) {
             --q.ticksLeft;
         }
+        if (buf.orbPending.active()) buf.orbPending.tick();
         if (buf.queue.empty()) {
             buf.shift = 0;
             buf.orbQueue = false;
+            buf.orbPending.clear();
         }
     }
 
@@ -4035,7 +4172,7 @@ namespace {
     }
 }
 
-// In-game menu: F3 in a level. Stage, the main switches,
+// In-game menu: five F3 presses in a level. Stage, the main switches,
 // status, and shortcuts to all settings / copy log / forget level.
 class BufferMenu : public geode::Popup {
     struct Option {
@@ -4430,7 +4567,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v2.98 loaded (GD 2.2091 / Geode 6). F3 opens the menu, F6 cycles the stage, F10 shows the path");
+    say("v2.99 loaded (GD 2.2091 / Geode 6). F3 x5 opens the menu, F6 cycles the stage, F10 shows the path");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -4586,7 +4723,7 @@ class $modify(BufPlayLayer, PlayLayer) {
             buf.panelLines.push_back(line);
         }
 
-        auto* hint = CCLabelBMFont::create("F6 stage  F3 menu  F8 copy log  F9 console  F10 path  F11 forget", "chatFont.fnt");
+        auto* hint = CCLabelBMFont::create("F6 stage  F3 x5 menu  F8 copy log  F9 console  F10 path  F11 forget", "chatFont.fnt");
         hint->setScale(0.45f);
         hint->setColor({ 160, 190, 255 });
         hint->setAnchorPoint({ 0.5f, 0.5f });
@@ -4764,9 +4901,13 @@ class $modify(BufPlayerObject, PlayerObject) {
             // Sample before predictions / CBF callbacks, including the first tick
             // after startpos, checkpoint or 0%. Never use the last run's step size.
             attempt_state::observeStep(buf, dt);
+            setTemporaryBypass(layer, bypassKeyDown());
+            if (!gameHasFocus()) {
+                buf.menuShortcut.reset();
+            }
             ++tickCount;
             ++logClock;
-            if (buf.enabled) {
+            if (buf.enabled && !buf.temporaryBypass) {
                 buf.usedThisAttempt = true;
             }
             if (buf.panelDirty) {
@@ -4783,7 +4924,7 @@ class $modify(BufPlayerObject, PlayerObject) {
             }
             driftStep(this);
             memoryTick();
-            if (buf.enabled) {
+            if (buf.enabled && !buf.temporaryBypass) {
                 deliverPending(layer, this);
                 livePath(layer, this);
             }
@@ -4900,13 +5041,16 @@ class $modify(BufPlayerObject, PlayerObject) {
                 return;
             }
             snapshotObject(ring);
-            // v2.43: the game can still refuse the orb inside ringJump, so the orb only counts
-            // as used if it actually changed the ghost's motion or gravity.
+            // The game can refuse ringJump. Require a real impulse/gravity change
+            // OR GD recording the ring's use (custom/toggle orbs need no impulse).
             double vy = m_yVelocity;
             bool upsideDown = m_isUpsideDown;
             bool dashing = m_isDashing;
+            bool recordedBefore = m_usedRings.contains(ring->m_uniqueID);
+            bool usedStepBefore = m_usedRingThisStep;
             PlayerObject::ringJump(ring, skipCheck);
-            if (m_yVelocity != vy || m_isUpsideDown != upsideDown || m_isDashing != dashing) {
+            if (orb_buffer_policy::activated(m_yVelocity != vy || m_isUpsideDown != upsideDown || m_isDashing != dashing,
+                    recordedBefore, m_usedRings.contains(ring->m_uniqueID), usedStepBefore, m_usedRingThisStep)) {
                 buf.orbsUsed.insert(ring);
                 if (buf.orbUsedTick < 0) {
                     buf.orbUsedTick = buf.simTick;
@@ -4920,14 +5064,14 @@ class $modify(BufPlayerObject, PlayerObject) {
 
     // Dash orbs don't go through ringJump.
     void startDashing(DashRingObject* ring) {
-        if (buf.simulating && isGhost(this)) {
+        PlayerObject::startDashing(ring);
+        if (buf.simulating && isGhost(this) && m_isDashing && m_dashRing == ring) {
             buf.orbsUsed.insert(ring);
             if (buf.orbUsedTick < 0) {
                 buf.orbUsedTick = buf.simTick;
                 buf.usedOrb = ring;
             }
         }
-        PlayerObject::startDashing(ring);
     }
 };
 
@@ -4935,13 +5079,18 @@ class $modify(BufPlayerObject, PlayerObject) {
 class $modify(BufKeyboard, CCKeyboardDispatcher) {
     bool dispatchKeyboardMSG(enumKeyCodes key, bool isKeyDown, bool isKeyRepeat, double timestamp) {
         auto* layer = GameManager::get()->m_playLayer;
-        // v2.85: the menu opens with plain F3 (it used to need Alt+F10). F10 stays the
-        // path-view toggle, so the two never collide.
-        if (menu_shortcut::shouldOpen(key == KEY_F3, isKeyDown, isKeyRepeat, layer != nullptr)) {
-            if (!layer->m_isPaused) {
-                layer->pauseGame(true);
+        bool openMenu = buf.menuShortcut.onEvent(key == KEY_F3, isKeyDown, isKeyRepeat, layer != nullptr);
+        if (layer && key == KEY_Tab) {
+            setTemporaryBypass(layer, isKeyDown);
+        }
+        // Reserve F3 so the first four presses cannot collide with other shortcuts.
+        if (layer && key == KEY_F3) {
+            if (openMenu) {
+                if (!layer->m_isPaused) {
+                    layer->pauseGame(true);
+                }
+                BufferMenu::open();
             }
-            BufferMenu::open();
             return true;
         }
         if (isKeyDown && !isKeyRepeat && layer) {
