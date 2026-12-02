@@ -6,6 +6,15 @@
 using namespace replay_guide_policy;
 
 int main() {
+    assert(displayText("A<cg>\nB\t") == "A cg  B ");
+    assert(displayText("abcdef", 3) == "abc...");
+    assert(displayText("\xc3\xa9", 2) == "\xc3\xa9"); // valid UTF-8 preserved
+    assert(displayText("\xc3\xa9", 1) == "...");      // never cut between bytes
+    assert(displayText("\xff\xc0\xaf") == "???");  // invalid/overlong UTF-8 replaced
+    assert(displayText("\xed\xa0\x80") == "???");  // surrogate codepoint rejected
+    assert(displayText("\xf4\x90\x80\x80") == "????");
+    assert(displayText("\xe2\x80\xae" "evil") == " evil"); // bidi controls removed
+    assert(displayText(std::string("a\0b", 3)) == "a b");
     assert(frame(480) == 240.0 && frame(481) == 240.5);
     assert(frame(480, ClockMode::NativeCounter) == 480.0);
     assert(unitsPerStep(ClockMode::PhysicsTicks) == 1.0 && unitsPerStep(ClockMode::NativeCounter) == 2.0);

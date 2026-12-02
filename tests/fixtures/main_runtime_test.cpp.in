@@ -258,7 +258,7 @@ int main() {
     reset(); startGuide(); setFrame(7); assert(physical(true));
     setFrame(8); assert(!physical(true));
     assert(!replayGuide.cursor.running && buf.queue.empty() && liveEvents.size() == 1); ++passed; // wrong edge never skips the recorded release
-    reset(); startGuide(); setFrame(0); buf.ticksAll = buf.orbWindow = 4;
+    reset(); startGuide(); setFrame(0); buf.ticksAll = 4; // larger orbWindow must NOT widen a guided edge
     assert(!physical(true) && !replayGuide.cursor.running && buf.queue.empty()); ++passed;
     reset(); startGuide(); setFrame(7); buf.train = true;
     assert(!physical(true) && buf.queue.empty() && liveEvents.size() == 1); ++passed;
@@ -309,5 +309,39 @@ int main() {
 
     reset(); startGuide(); setFrame(7); buf.budgetMs = -1;
     assert(!physical(true) && buf.queue.empty() && !guidePrediction && !buf.simulating); ++passed;
+
+    reset(); startGuide({{20,1,false,true},{40,1,false,false}});
+    replayGuide.clockMode = replay_guide_policy::ClockMode::NativeCounter;
+    setFrame(7); assert(physical(true) && buf.queue.front().guideFrame == 20);
+    setFrame(9); deliverPending(&layer, &real1); assert(liveEvents.empty());
+    setFrame(10); deliverPending(&layer, &real1);
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{20,true}})); ++passed;
+    reset(); startGuide({{19,1,false,true},{40,1,false,false}});
+    replayGuide.clockMode = replay_guide_policy::ClockMode::NativeCounter;
+    setFrame(7); assert(!physical(true) && !replayGuide.cursor.running && buf.queue.empty()); ++passed; // no rounding an unreachable half tick
+    reset(); startGuide(); replayGuide.offset = 5;
+    setFrame(7); assert(physical(true) && buf.queue.front().guideFrame == 15);
+    setFrame(14); deliverPending(&layer, &real1); assert(liveEvents.empty());
+    setFrame(15); deliverPending(&layer, &real1); assert(liveEvents.front().first == 15); ++passed;
+    reset(); startGuide(); setFrame(7); assert(physical(true));
+    buf.train = true; setFrame(8); deliverPending(&layer, &real1);
+    assert(buf.queue.empty() && !replayGuide.cursor.running && liveEvents.size() == 1 && liveEvents.front().first == 8); ++passed; // mid-delay switch to hints-only follows physical state now, not at the old target
+    reset(); startGuide(); buf.train = true; setFrame(7); deliverPending(&layer, &real1);
+    assert(replayGuide.cursor.running && liveEvents.empty()); ++passed; // guide hints aren't suspended on every training tick
+    prepareAuto(); buf.autoReleased = true; buf.appliedInput = false; buf.train = true;
+    deliverPending(&layer, &real1);
+    assert(!buf.autoReleased && buf.appliedInput && liveEvents.size() == 1 && liveEvents.front().second); ++passed; // training restores an already-auto-released physical hold
+    prepareAuto(); layer.m_isPracticeMode = false;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && buf.simRuns == 0); ++passed;
+    prepareAuto(); layer.m_isPracticeMode = false; buf.autoNormalRuns = true; buf.practiceOnly = true;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && buf.simRuns == 0); ++passed;
+    prepareAuto(); layer.m_isPracticeMode = false; buf.autoNormalRuns = true;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.size() == 1 && buf.autoReleased); ++passed;
+    reset(); startGuide(); setFrame(7); scenario.portalAt = 1;
+    assert(!physical(true) && buf.queue.empty() && !replayGuide.cursor.running); ++passed; // don't move a click past an unsimulated portal
+    reset(); startGuide(); setFrame(7); scenario.portalAt = 20;
+    assert(physical(true) && buf.queue.size() == 1); ++passed; // recorded input is reachable; later prefix boundary isn't called a full route proof
+    reset(); startGuide(); setFrame(7); scenario.autoOrbWouldSave = true; scenario.requirePressBy = 70;
+    assert(!physical(true) && buf.queue.empty() && !replayGuide.cursor.running); ++passed; // no imagined orb activation in a guided forecast
     std::cout << "main runtime regressions: " << passed << " scenarios passed\n";
 }

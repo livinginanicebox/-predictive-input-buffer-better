@@ -1406,10 +1406,13 @@ namespace {
     }
 
     void observeReplayGuide(PlayLayer* layer) {
-        if (!replayGuide.enabled || !replayGuide.replay || !replayGuide.cursor.running) return;
+        if (!layer || !replayGuide.enabled || !replayGuide.replay || !replayGuide.cursor.running) return;
         if (!replayGuideContext(layer)) {
             // Transient override transitions are silent, including in the guide.
-            stopReplayGuide(layer, "Restart to re-arm", !buf.temporaryBypass);
+            std::string reason = buf.temporaryBypass ? "Restart to re-arm" : !buf.enabled ? "F6 stage is off; enable it and restart" :
+                buf.practiceOnly && !layer->m_isPracticeMode ? "Practice-only restriction; restart in an allowed mode" :
+                "Buffering is disabled for this mode; restart to re-arm";
+            stopReplayGuide(layer, std::move(reason), !buf.temporaryBypass);
             return;
         }
         if (!replayGuide.clock.observe(layer->m_gameState.m_currentProgress, layer->m_gameState.m_levelTime)) {
@@ -4407,6 +4410,16 @@ namespace {
         if (buf.sinceInput <= 998) {
             ++buf.sinceInput;
         }
+        if (buf.train) {
+            // Switching to hints-only also cancels a delay/automatic release
+            // already in flight. A guide with no pending real input can still
+            // provide hints; do not suspend that cursor every training tick.
+            if (!buf.queue.empty() || buf.autoReleased || buf.autoDash) resetPending();
+            buf.autoReleased = buf.autoDash = false;
+            if (!player->m_isDead && buf.appliedInput != buf.realInput) sendButton(layer, buf.realInput);
+            sweepGhostLayer();
+            return;
+        }
         if (hasGuidedQueue()) {
             if (!replayGuideContext(layer) || !replayGuide.cursor.running || !replayGuide.clock.ready ||
                 !replay_guide_policy::ratesMatch(replayGuide.replay->tps, replayGuide.clock.tps)) {
@@ -4527,13 +4540,8 @@ namespace {
 // Imports deliberately belong to this level session, not a global playback mode.
 // Leaving the level clears the binding and invalidates asynchronous picker results.
 namespace {
-    std::string replayText(std::string text, size_t limit = 72) {
-        for (auto& c : text) {
-            auto b = static_cast<unsigned char>(c);
-            if (b < 32 || b == 127 || c == '<' || c == '>') c = ' ';
-        }
-        if (text.size() > limit) { text.resize(limit); text += "..."; }
-        return text;
+    std::string replayText(std::string_view text, size_t limit = 72) {
+        return replay_guide_policy::displayText(text, limit);
     }
 
     gdr2::ParseResult readGdr2File(std::filesystem::path const& path) {
@@ -4630,6 +4638,10 @@ namespace {
     void armReplayGuide(uint64_t level, uint64_t request) {
         if (!guideRequestCurrent(level, request) || !replayGuide.replay) return;
         auto* layer = GameManager::get()->m_playLayer;
+        if (!buf.enabled || (buf.practiceOnly && !layer->m_isPracticeMode)) {
+            FLAlertLayer::create("Cannot arm guide", "Enable an F6 stage first and use a mode allowed by Practice mode only.", "OK")->show();
+            return;
+        }
         auto* l = layer->m_level;
         auto problem = replay_guide_policy::incompatibility(*replayGuide.replay,
             static_cast<uint32_t>(std::max(0, l->m_levelID.value())), l->m_levelName, layer->m_isPlatformer, l->m_twoPlayerMode);

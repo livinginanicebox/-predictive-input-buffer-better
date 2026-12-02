@@ -7,11 +7,50 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace replay_guide_policy {
     constexpr double LATE_TOLERANCE = 1.0; // cannot rewind; an already-late input is passed, never delayed
     constexpr int MAX_OFFSET = 2400;
     constexpr size_t MAX_FORECAST_EVENTS = 4096;
+
+    // Metadata/filenames are untrusted UI text. Keep valid UTF-8, never split a
+    // codepoint at the display limit, and remove markup/control/bidi spoofing.
+    inline std::string displayText(std::string_view text, size_t limit = 72) {
+        std::string out;
+        size_t at = 0;
+        while (at < text.size() && out.size() < limit) {
+            auto first = static_cast<unsigned char>(text[at]);
+            if (first < 0x80) {
+                out += first < 32 || first == 127 || first == '<' || first == '>' ? ' ' : static_cast<char>(first);
+                ++at;
+                continue;
+            }
+            size_t length = first >= 0xc2 && first <= 0xdf ? 2 : first >= 0xe0 && first <= 0xef ? 3 :
+                first >= 0xf0 && first <= 0xf4 ? 4 : 0;
+            uint32_t code = length ? first & (0x7f >> length) : 0;
+            bool valid = length && length <= text.size() - at;
+            for (size_t i = 1; valid && i < length; ++i) {
+                auto b = static_cast<unsigned char>(text[at + i]);
+                valid = (b & 0xc0) == 0x80;
+                code = (code << 6) | (b & 0x3f);
+            }
+            valid = valid && code >= (length == 2 ? 0x80u : length == 3 ? 0x800u : 0x10000u) &&
+                code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff);
+            if (!valid) { out += '?'; ++at; continue; }
+            if ((code >= 0x80 && code <= 0x9f) || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
+                out += ' ';
+            }
+            else {
+                if (length > limit - out.size()) break;
+                out.append(text.substr(at, length));
+            }
+            at += length;
+        }
+        if (at < text.size()) out += "...";
+        return out;
+    }
+
     enum class ClockMode { PhysicsTicks, NativeCounter };
 
     // Since GD 2.208, m_currentProgress counts HALF ticks (480/s at 240 TPS).
