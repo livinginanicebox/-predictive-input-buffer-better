@@ -1047,6 +1047,8 @@ namespace {
     int motionTick = -1;
     float motionPhase = 1.f, motionStep = TICK;
     bool motionDirty = true;
+    bool worldAlreadyAdvanced = false;
+    bool motionWorldAdvanced = false;
     PlayLayer* motionLayer = nullptr;
 
     void invalidateMovingPrediction() { motionDirty = true; }
@@ -1096,12 +1098,13 @@ namespace {
             return;
         }
         if (!motionDirty && motionTick == tickCount && motionLayer == layer &&
-            motionPhase == buf.firstStep && motionStep == buf.tickLength) return;
+            motionPhase == buf.firstStep && motionStep == buf.tickLength && motionWorldAdvanced == worldAlreadyAdvanced) return;
         clearMovingPrediction();
         motionTick = tickCount;
         motionLayer = layer;
         motionPhase = buf.firstStep;
         motionStep = buf.tickLength;
+        motionWorldAdvanced = worldAlreadyAdvanced;
         motionDirty = false;
 
         struct Group {
@@ -1239,12 +1242,14 @@ namespace {
     }
 
     void placeMovers(int step) {
-        double seconds = step > 0 ? (step - 1 + std::clamp(static_cast<double>(motionPhase), 0.0, 1.0)) * motionStep / 60.0 : 0.0;
+        moving_object_policy::StepTiming timing{motionStep / 60.0, motionPhase, motionWorldAdvanced};
+        double seconds = timing.secondsAt(step);
         for (auto const& mover : movers) {
             auto pose = mover.path.at(seconds, [&](size_t index) {
                 auto& curve = motionCommands[index].progress;
                 return std::pair<moving_object_policy::Command const&, double>{curve.command,
-                    curve.at(step, motionPhase, motionStep / 60.0, cachedMotionValues, nativeEase)};
+                    curve.at(timing.commandStep(step), timing.commandFirstStep(), timing.secondsPerStep,
+                        cachedMotionValues, nativeEase)};
             });
             auto delta = pose.position - mover.path.base.position;
             // Preserve node floats AND GD's double-precision position separately.
@@ -1271,7 +1276,8 @@ namespace {
         auto pose = path.at(seconds, [&](size_t index) {
             auto const& command = motionCommands[index].progress.command;
             return std::pair<moving_object_policy::Command const&, double>{command,
-                command.time.frozen ? 0.0 : command.time.value(seconds, nativeEase)};
+                command.time.frozen ? 0.0 : command.progressAfter(seconds,
+                    std::clamp(static_cast<double>(motionPhase), 0.0, 1.0) * motionStep / 60.0, nativeEase)};
         });
         auto delta = pose.position - path.base.position;
         rect.origin.x += static_cast<float>(delta.x);
@@ -5045,6 +5051,14 @@ class $modify(BufPlayerObject, PlayerObject) {
         }
         auto* layer = GameManager::get()->m_playLayer;
         bool isP1 = layer && this == layer->m_player1;
+        struct WorldStepScope {
+            bool previous = worldAlreadyAdvanced;
+            explicit WorldStepScope(bool realPlayer) { worldAlreadyAdvanced = previous || realPlayer; }
+            ~WorldStepScope() { worldAlreadyAdvanced = previous; }
+        } worldStep(layer && (isP1 || this == layer->m_player2));
+        // GD has already applied move actions before either real player's update.
+        // Deferred delivery/live prediction and CBF inputs here must reuse that
+        // first world pose, not advance an easing curve twice for one game step.
         auto const attempt = buf.attemptSerial;
         if (isP1) {
             // Sample before predictions / CBF callbacks, including the first tick
@@ -5338,7 +5352,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             // Discover motion during real collision queries as well as searches.
             // Otherwise the first orb-only input never got a movement history.
             if (buf.restoreDepth == 0 && (buf.avoidMovers || buf.predictMovers) && objects &&
-                this == GameManager::get()->m_playLayer) {
+                static_cast<GJBaseGameLayer*>(this) == static_cast<GJBaseGameLayer*>(GameManager::get()->m_playLayer)) {
                 int count = std::min(std::max(0, objectCount), static_cast<int>(objects->size()));
                 for (int i = 0; i < count; ++i) {
                     if (motionRelevant((*objects)[i])) watchObject((*objects)[i], false);

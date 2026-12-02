@@ -1,4 +1,10 @@
+// Geode's Windows precompiled header defines the legacy near/far macros before
+// our headers. Exercise that include environment even on non-Windows hosts.
+#define near
+#define far
 #include "../src/moving_object_policy.hpp"
+#undef near
+#undef far
 #include <array>
 #include <cassert>
 #include <limits>
@@ -55,7 +61,9 @@ static double ease(double t, int style, double rate) {
 
 struct NativeCommand {
     int m_commandType = 0;
-    double m_duration = 1.0, m_deltaTime = 0.25;
+    double m_duration = 1.0, m_deltaTime = 0.375; // independent duration clock
+    float m_deltaTimeInFloat = 0.25f; // the actual easing clock
+    bool m_alreadyUpdated = false;
     int m_easingType = 0;
     double m_easingRate = 2.0;
     bool m_disabled = false, m_finished = false;
@@ -85,22 +93,31 @@ static void timelines() {
                 native = {};
                 native.m_easingType = style;
                 native.m_easingRate = rate;
-                native.m_deltaTime = elapsed;
-                auto ref = [&](double t) { return t <= 0.0 ? 0.0 : t >= 1.0 ? 1.0 : ease(t, style, rate); };
-                double at = ref(elapsed);
-                native.m_currentXOffset = native.m_moveOffset.x * at;
-                native.m_currentYOffset = native.m_moveOffset.y * at;
+                native.m_deltaTimeInFloat = static_cast<float>(elapsed);
+                auto ref = [&](double seconds) {
+                    float clock = native.m_deltaTimeInFloat + static_cast<float>(seconds);
+                    return ease(static_cast<float>(std::clamp(static_cast<double>(clock) / native.m_duration, 0.0, 1.0)), style, rate);
+                };
+                auto share = [](double extent, double progress) {
+                    float value = static_cast<float>(extent);
+                    return static_cast<double>(value - (1.f - static_cast<float>(progress)) * value);
+                };
+                double at = ref(0.0);
+                native.m_currentXOffset = share(native.m_moveOffset.x, at);
+                native.m_currentYOffset = share(native.m_moveOffset.y, at);
                 auto before = native;
                 command = snapshot(native, ease);
                 assert(command && native == before);
                 for (double dt : {0.001, 0.02, 0.1, 0.5, 2.0}) {
-                    same(command->translation(command->time.value(dt, ease)), native.m_moveOffset * (ref(elapsed + dt) - at));
+                    same(command->translation(command->time.value(dt, ease)),
+                        {share(native.m_moveOffset.x, ref(dt)) - native.m_currentXOffset,
+                         share(native.m_moveOffset.y, ref(dt)) - native.m_currentYOffset});
                 }
             }
         }
     }
     native = {};
-    native.m_easingType = 18; native.m_deltaTime = 0.0;
+    native.m_easingType = 18; native.m_deltaTimeInFloat = 0.f;
     native.m_currentXOffset = native.m_currentYOffset = 0.0;
     command = snapshot(native, ease);
     assert(command && command->time.value(0.7, ease) > 1.0); // preserve back overshoot
@@ -143,7 +160,7 @@ static void timelines() {
     }
     native = {}; native.m_easingRate = std::numeric_limits<double>::quiet_NaN();
     assert(!snapshot(native, ease));
-    native = {}; native.m_deltaTime = -1.0;
+    native = {}; native.m_deltaTimeInFloat = -1.f;
     assert(!snapshot(native, ease));
     native = {}; native.m_moveOffset.x = std::numeric_limits<double>::infinity();
     assert(!snapshot(native, ease));
@@ -176,6 +193,83 @@ static void cachingAndPhase() {
     ProgressCache bounded{command, {}};
     for (std::size_t i = 0; i < ProgressCache::MAX_PER_CURVE + 10; ++i) bounded.at(static_cast<int>(i + 1), 1.0, 0.00001, used, counted);
     assert(bounded.values.size() == ProgressCache::MAX_PER_CURVE && used == ProgressCache::MAX_PER_CURVE);
+}
+
+static void nativeClocks() {
+    for (double first : {0.2, 1.0}) {
+        StepTiming before{0.01, first, false};
+        StepTiming during{0.01, first, true};
+        assert(before.commandStep(0) == 0 && during.commandStep(0) == 0);
+        assert(near(before.secondsAt(1), first * 0.01));
+        assert(near(before.secondsAt(2), (1.0 + first) * 0.01));
+        assert(during.secondsAt(1) == 0.0 && during.commandStep(1) == 0);
+        assert(near(during.secondsAt(2), 0.01) && during.commandStep(2) == 1);
+        assert(near(during.secondsAt(3), 0.02));
+        assert(during.commandFirstStep() == 1.0); // not the partial player's remainder a second time
+    }
+
+    // A duration clock one step ahead must not force fallback or advance the
+    // obstacle one step too far. The easing phase is the separate FLOAT clock.
+    for (int style = 0; style <= 18; ++style) {
+        for (bool pending : {false, true}) {
+            for (double first : {0.2, 1.0}) {
+                NativeCommand native;
+                native.m_deltaTimeInFloat = pending ? 0.f : 0.3f;
+                native.m_deltaTime = native.m_deltaTimeInFloat + 0.125;
+                native.m_alreadyUpdated = pending;
+                native.m_easingType = style;
+                native.m_duration = 1.3;
+                native.m_easingRate = 0.7;
+                auto share = [](double extent, double progress) {
+                    float value = static_cast<float>(extent);
+                    return static_cast<double>(value - (1.f - static_cast<float>(progress)) * value);
+                };
+                auto progress = [&](float clock) {
+                    float t = static_cast<float>(std::clamp(static_cast<double>(clock) / native.m_duration, 0.0, 1.0));
+                    return ease(t, style, native.m_easingRate);
+                };
+                native.m_currentXOffset = share(native.m_moveOffset.x, progress(native.m_deltaTimeInFloat));
+                native.m_currentYOffset = share(native.m_moveOffset.y, progress(native.m_deltaTimeInFloat));
+                auto before = native;
+                auto command = snapshot(native, ease);
+                assert(command && command->time.elapsed == native.m_deltaTimeInFloat);
+                ProgressCache curve{*command, {}};
+                std::size_t used = 0;
+                float clock = native.m_deltaTimeInFloat;
+                constexpr double dt = 1.0 / 240.0;
+                for (int step = 1; step <= 400; ++step) {
+                    if (!pending || step != 1) clock += static_cast<float>(step == 1 ? dt * first : dt);
+                    double actual = curve.at(step, first, dt, used, ease);
+                    assert(actual == progress(clock));
+                    same(command->translation(actual), {share(native.m_moveOffset.x, progress(clock)) - native.m_currentXOffset,
+                        share(native.m_moveOffset.y, progress(clock)) - native.m_currentYOffset});
+                    assert(curve.at(step, first, dt, used, ease) == actual); // next object/candidate shares the phase
+                }
+                assert(native == before);
+                // Sparse/rewound requests still use the same immutable timeline.
+                assert(curve.values.size() == 400 && used == 400);
+                double seventh = curve.values.at(6);
+                assert(curve.at(7, first, dt, used, ease) == seventh);
+                assert(curve.at(10000, first, dt, used, ease) == progress(static_cast<float>(native.m_duration + 1.0)));
+            }
+        }
+    }
+
+    // Native easing owns its endpoint values. Do not silently turn an engine
+    // exponential's endpoint or rounding into a guessed 0/1 formula.
+    Timeline native{1.0, 0.0, 11, 2.0, false, true};
+    auto endpoint = [](double t, int, double) { return 0.01 + 0.98 * t; };
+    assert(near(native.value(0.0, endpoint), 0.01));
+    assert(near(native.value(100.0, endpoint), 0.99));
+
+    NativeCommand fresh;
+    fresh.m_deltaTimeInFloat = 0.f;
+    fresh.m_deltaTime = 0.004;
+    fresh.m_alreadyUpdated = true;
+    fresh.m_currentXOffset = fresh.m_currentYOffset = 0.0;
+    auto command = *snapshot(fresh, ease);
+    assert(command.progressAfter(0.002, 0.002, ease) == 0.0);
+    assert(command.progressAfter(0.006, 0.002, ease) > 0.0);
 }
 
 static void observedMotion() {
@@ -298,6 +392,7 @@ static void trajectories() {
 int main() {
     timelines();
     cachingAndPhase();
+    nativeClocks();
     observedMotion();
     trajectories();
 }

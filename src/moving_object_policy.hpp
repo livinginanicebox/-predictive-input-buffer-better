@@ -40,6 +40,7 @@ namespace moving_object_policy {
         int easing = 0;
         double rate = 2.0;
         bool frozen = false;
+        bool nativePrecision = false;
 
         bool valid() const {
             return std::isfinite(duration) && duration >= 0.0 && std::isfinite(elapsed) && elapsed >= 0.0 &&
@@ -47,15 +48,41 @@ namespace moving_object_policy {
         }
 
         template <typename Ease>
-        double value(double seconds, Ease ease) const {
-            if (!valid() || !std::isfinite(seconds)) return std::numeric_limits<double>::quiet_NaN();
-            double time = std::clamp(elapsed + seconds, 0.0, duration);
-            if (time <= 0.0) return 0.0;
-            if (time >= duration) return 1.0; // stop AT the endpoint, never extrapolate past it
-            double t = time / duration;
-            // Do not clamp the RESULT: back/elastic legitimately overshoot and
-            // bounce reverses direction. Only their normalized TIME is bounded.
+        double atElapsed(double clock, Ease ease) const {
+            if (!valid() || !std::isfinite(clock)) return std::numeric_limits<double>::quiet_NaN();
+            double t = duration > EPSILON ? std::clamp(clock / duration, 0.0, 1.0) : 1.0;
+            if (nativePrecision) t = static_cast<float>(t);
+            // Bound TIME, not the result. Native back/elastic overshoot, bounce
+            // reversals and even an easing's own endpoint rounding are retained.
             return easing == 0 ? t : ease(t, easing, rate > 0.0 ? rate : 2.0);
+        }
+
+        template <typename Ease>
+        double value(double seconds, Ease ease) const {
+            double clock = nativePrecision
+                ? static_cast<double>(static_cast<float>(elapsed) + static_cast<float>(seconds)) : elapsed + seconds;
+            return std::isfinite(seconds) ? atElapsed(clock, ease) : std::numeric_limits<double>::quiet_NaN();
+        }
+    };
+
+    // Inputs queued by GD are processed before the world's move actions; inputs
+    // delivered inside PlayerObject::update (including CBF) see those actions
+    // already applied. In the latter case the first ghost physics step must not
+    // advance the world a second time, even if it is only a partial player step.
+    struct StepTiming {
+        double secondsPerStep = 1.0 / 240.0;
+        double firstStep = 1.0;
+        bool worldAlreadyAdvanced = false;
+
+        int commandStep(int playerStep) const {
+            return playerStep <= 0 ? 0 : playerStep - (worldAlreadyAdvanced ? 1 : 0);
+        }
+        double commandFirstStep() const {
+            return worldAlreadyAdvanced ? 1.0 : std::clamp(firstStep, 0.0, 1.0);
+        }
+        double secondsAt(int playerStep) const {
+            int step = commandStep(playerStep);
+            return step > 0 ? (step - 1 + commandFirstStep()) * secondsPerStep : 0.0;
         }
     };
 
@@ -67,6 +94,22 @@ namespace moving_object_policy {
         Vec offset, applied;
         double degrees = 0.0, appliedDegrees = 0.0;
         bool lockRotation = false;
+        bool skipFirstStep = false;
+
+        double share(double extent, double progress) const {
+            if (!time.nativePrecision) return extent * progress;
+            // updateAction receives float action values and computes the new
+            // offset in float before storing it in the double bookkeeping field.
+            float value = static_cast<float>(extent);
+            return value - (1.f - static_cast<float>(progress)) * value;
+        }
+
+        template <typename Ease>
+        double progressAfter(double seconds, double firstStepSeconds, Ease ease) const {
+            // A newly created action clears its first-update flag without
+            // advancing the easing clock on that call (the duration clock differs).
+            return time.value(std::max(0.0, seconds - (skipFirstStep ? firstStepSeconds : 0.0)), ease);
+        }
 
         // The active action's bookkeeping must agree with its time/curve. Reject
         // an unfamiliar phase/layout instead of jumping the obstacle on tick one.
@@ -76,19 +119,19 @@ namespace moving_object_policy {
                 !std::isfinite(degrees) || !std::isfinite(appliedDegrees)) return false;
             if (time.frozen) return true;
             double at = time.value(0.0, ease);
-            auto near = [](double actual, double expected, double extent) {
+            auto agrees = [](double actual, double expected, double extent) {
                 return std::isfinite(expected) && std::abs(actual - expected) <= 0.002 + std::abs(extent) * 2e-5;
             };
             return kind == CommandKind::Move
-                ? near(applied.x, offset.x * at, offset.x) && near(applied.y, offset.y * at, offset.y)
-                : near(appliedDegrees, degrees * at, degrees);
+                ? agrees(applied.x, share(offset.x, at), offset.x) && agrees(applied.y, share(offset.y, at), offset.y)
+                : agrees(appliedDegrees, share(degrees, at), degrees);
         }
 
         Vec translation(double progress) const {
-            return time.frozen ? Vec{} : offset * progress - applied;
+            return time.frozen ? Vec{} : Vec{share(offset.x, progress) - applied.x, share(offset.y, progress) - applied.y};
         }
         double rotation(double progress) const {
-            return time.frozen ? 0.0 : degrees * progress - appliedDegrees;
+            return time.frozen ? 0.0 : share(degrees, progress) - appliedDegrees;
         }
     };
 
@@ -98,8 +141,12 @@ namespace moving_object_policy {
     template <typename NativeCommand, typename Ease>
     std::optional<Command> snapshot(NativeCommand const& native, Ease ease) {
         Command result;
-        result.time = {native.m_duration, native.m_deltaTime, static_cast<int>(native.m_easingType),
-            native.m_easingRate, native.m_disabled || native.m_finished};
+        // m_deltaTime is the duration/finish clock, not the easing phase.
+        // Eased actions use the independent float clock, which skips creation's
+        // first update and accumulates float dt on each subsequent real step.
+        result.time = {native.m_duration, native.m_deltaTimeInFloat, static_cast<int>(native.m_easingType),
+            native.m_easingRate, native.m_disabled || native.m_finished, true};
+        result.skipFirstStep = native.m_alreadyUpdated;
         if (native.m_commandType == 0) {
             if (native.m_lockToPlayerX || native.m_lockToPlayerY || native.m_lockToCameraX || native.m_lockToCameraY ||
                 native.m_lockedInX || native.m_lockedInY) return std::nullopt;
@@ -122,6 +169,8 @@ namespace moving_object_policy {
     struct ProgressCache {
         Command command;
         std::vector<double> values;
+        int clockStep = 0;
+        double clock = 0.0;
         static constexpr std::size_t MAX_PER_CURVE = 4096;
         static constexpr std::size_t MAX_TOTAL = 65536;
 
@@ -129,9 +178,30 @@ namespace moving_object_policy {
         double at(int step, double firstStep, double secondsPerStep, std::size_t& cached, Ease ease) {
             if (command.time.frozen) return 0.0;
             if (step < 1) return command.time.value(0.0, ease);
+            if (!std::isfinite(firstStep) || !std::isfinite(secondsPerStep) || secondsPerStep <= 0.0)
+                return std::numeric_limits<double>::quiet_NaN();
             auto index = static_cast<std::size_t>(step - 1);
             if (index < values.size()) return values[index];
-            double result = command.time.value((step - 1 + std::clamp(firstStep, 0.0, 1.0)) * secondsPerStep, ease);
+            double result;
+            if (command.time.nativePrecision) {
+                // Match the native float clock, rather than adding a double
+                // horizon to the duration clock. Keep an O(1) cursor for uncached
+                // sequential steps even after the shared table reaches its cap.
+                if (clockStep == 0 || step < clockStep) {
+                    clockStep = 0;
+                    clock = command.time.elapsed;
+                }
+                while (clockStep < step) {
+                    double dt = clockStep == 0
+                        ? (command.skipFirstStep ? 0.0 : std::clamp(firstStep, 0.0, 1.0) * secondsPerStep) : secondsPerStep;
+                    clock = static_cast<float>(static_cast<float>(clock) + static_cast<float>(dt));
+                    ++clockStep;
+                    if (clock >= command.time.duration) { clockStep = step; break; }
+                }
+                result = command.time.atElapsed(clock, ease);
+            }
+            else result = command.progressAfter((step - 1 + std::clamp(firstStep, 0.0, 1.0)) * secondsPerStep,
+                std::clamp(firstStep, 0.0, 1.0) * secondsPerStep, ease);
             if (index == values.size() && index < MAX_PER_CURVE && cached < MAX_TOTAL && std::isfinite(result)) {
                 values.push_back(result);
                 ++cached;
