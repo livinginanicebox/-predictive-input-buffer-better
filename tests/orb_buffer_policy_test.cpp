@@ -115,6 +115,12 @@ int main() {
     assert(!activated(false, true, true, true, true));    // already-used ring is not a new activation
     assert(!activated(false, false, false, false, false)); // GD rejected the press
 
+    assert(preserveCurrentActivation(true, true, false, 3)); // exit during the current CBF remainder
+    assert(preserveCurrentActivation(true, true, true, 0));  // no later contact tick remains
+    assert(!preserveCurrentActivation(true, true, true, 2)); // room for safe-window retiming
+    assert(!preserveCurrentActivation(false, true, false, 0)); // never invent an unverified current activation
+    assert(!preserveCurrentActivation(true, false, false, 0)); // already outside: do not substitute another orb
+
     int target = 1, other = 2;
     PendingActivation<int> pending;
     assert(pending.decide(true, false, 12) == Delivery::KeepTiming);

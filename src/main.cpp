@@ -1943,6 +1943,9 @@ namespace {
         return st(mini ? std::max(20, wh - 15) : wh) + st(8);
     }
 
+    bool touchingTargetOrb(PlayerObject* player, GameObject* target);
+    bool staysInTargetOrb(PlayerObject* player, GameObject* target, float stepFraction = 1.f);
+
     // v2.96: search across the entire first orb pass before filling in individual
     // ticks, then center the widest verified safe window. Later orbs cannot extend
     // this target's contact range, and every candidate obeys the effective reach.
@@ -2008,6 +2011,15 @@ namespace {
             return 0;
         }
         auto range = orb_buffer_policy::clickRange(touch, lastTouch, reach);
+        if (immediateTarget && orb_buffer_policy::preserveCurrentActivation(true,
+                touchingTargetOrb(p1, immediateTarget) || (dual && touchingTargetOrb(p2, immediateTarget)),
+                staysInTargetOrb(p1, immediateTarget, buf.firstStep) ||
+                    (dual && staysInTargetOrb(p2, immediateTarget, buf.firstStep)), lastTouch)) {
+            // The queued-delivery guard cannot help a CBF click that would leave
+            // contact during the remainder of THIS update. Let it fire right now.
+            originalOrbUsed = true;
+            return 0;
+        }
         bool onOrb = prediction_policy::pressOnOrb(touch, buf.queue.empty());
         int chain = std::clamp(std::max(touch, chainLastTouch) / st(24) + 1, 1, 4);
         // Ship keeps its existing judgement horizon so working feathers stay untouched.
@@ -4051,14 +4063,15 @@ namespace {
             player->m_touchingRings->containsObject(target);
     }
 
-    bool staysInTargetOrb(PlayerObject* player, GameObject* target) {
+    bool staysInTargetOrb(PlayerObject* player, GameObject* target, float stepFraction) {
         if (!touchingTargetOrb(player, target)) {
             return false;
         }
         auto rect = player->getObjectRect();
-        float dx = (311.58f / 60.f) * (std::abs(player->m_playerSpeed) / 0.9f) * buf.tickLength;
+        float dt = buf.tickLength * std::clamp(stepFraction, 0.f, 1.f);
+        float dx = (311.58f / 60.f) * (std::abs(player->m_playerSpeed) / 0.9f) * dt;
         if (player->m_isGoingLeft) dx = -dx;
-        float dy = static_cast<float>(player->m_yVelocity * buf.tickLength);
+        float dy = static_cast<float>(player->m_yVelocity * dt);
         if (player->m_isSideways) std::swap(dx, dy);
         rect.origin.x += dx;
         rect.origin.y += dy;
@@ -5064,6 +5077,11 @@ class $modify(BufPlayerObject, PlayerObject) {
 
     // Dash orbs don't go through ringJump.
     void startDashing(DashRingObject* ring) {
+        if (buf.simulating && isGhost(this)) {
+            // Tick-zero contacts can activate a dash before playerTouchedRing
+            // runs. Snapshot it here too, before GD claims/mutates the real orb.
+            snapshotObject(ring);
+        }
         PlayerObject::startDashing(ring);
         if (buf.simulating && isGhost(this) && m_isDashing && m_dashRing == ring) {
             buf.orbsUsed.insert(ring);
@@ -5082,6 +5100,9 @@ class $modify(BufKeyboard, CCKeyboardDispatcher) {
         bool openMenu = buf.menuShortcut.onEvent(key == KEY_F3, isKeyDown, isKeyRepeat, layer != nullptr);
         if (layer && key == KEY_Tab) {
             setTemporaryBypass(layer, isKeyDown);
+            // Keep GD's own Tab handling, but never let a rebound mod shortcut
+            // change the stage or announce anything on this silent override key.
+            return CCKeyboardDispatcher::dispatchKeyboardMSG(key, isKeyDown, isKeyRepeat, timestamp);
         }
         // Reserve F3 so the first four presses cannot collide with other shortcuts.
         if (layer && key == KEY_F3) {

@@ -15,6 +15,13 @@ namespace orb_buffer_policy {
         return motionChanged || (!recordedBefore && recordedAfter) || (!usedStepBefore && usedStepAfter);
     }
 
+    // A mid-tick click may be the LAST current contact: waiting even until the
+    // next delivery callback would already be too late. Preserve its verified
+    // activation immediately instead of queuing an otherwise better route.
+    constexpr bool preserveCurrentActivation(bool alreadyActivates, bool touching, bool staysThisStep, int remaining) {
+        return alreadyActivates && touching && (!staysThisStep || remaining <= 0);
+    }
+
     enum class Delivery { KeepTiming, WaitForContact, FireNow };
 
     template <typename Target>
