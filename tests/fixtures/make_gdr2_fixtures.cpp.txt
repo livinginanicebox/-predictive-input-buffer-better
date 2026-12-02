@@ -1,0 +1,34 @@
+// Original fixture data; compile against an external checkout of GDReplayFormat.
+// c++ -std=c++23 -x c++ -I<upstream>/include/gdr make_gdr2_fixtures.cpp.txt -o make-fixtures
+// Run in tests/fixtures/. No upstream implementation is vendored in this repo.
+#include "gdr.hpp"
+#include "physics_extension.hpp"
+#include <cassert>
+
+int main() {
+    gdr::Replay<> plain("InputBufferFixture", 1);
+    plain.author = "Regression tests";
+    plain.description = "Plain GDR v2 wire compatibility fixture";
+    plain.duration = 1.f;
+    plain.gameVersion = 22091;
+    plain.framerate = 240.0;
+    plain.seed = 12345;
+    plain.levelInfo = gdr::Level("Orb platform route", 1001);
+    plain.inputs.emplace_back(12, 1, false, true);
+    plain.inputs.emplace_back(24, 1, false, false);
+    plain.inputs.emplace_back(120, 1, false, true);
+    plain.inputs.emplace_back(132, 1, false, false);
+    auto a = plain.exportData("gdr2-v2-plain.gdr2");
+    assert(a.isOk());
+
+    gdr::Replay<void, PhysicsInput> phys("InputBufferFixture", 1);
+    phys.author = "Regression tests";
+    phys.description = "Standard Phys input extension wire compatibility fixture";
+    phys.duration = 1.f;
+    phys.gameVersion = 22091;
+    phys.levelInfo = gdr::Level("Orb platform route", 1001);
+    phys.inputs.emplace_back(24, 1, false, true, 100.f, 20.f, 90.f, 1.25, -2.5);
+    phys.inputs.emplace_back(48, 1, false, false, 130.f, 50.f, 180.f, 1.25, 3.5);
+    auto b = phys.exportData("gdr2-v2-phys.gdr2");
+    assert(b.isOk());
+}

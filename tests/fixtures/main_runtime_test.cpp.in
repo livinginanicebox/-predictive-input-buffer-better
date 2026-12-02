@@ -1,0 +1,313 @@
+// Generated with verbatim production functions from src/main.cpp. The surrounding
+// types model deterministic collisions/clocks, not Geometry Dash's physics engine.
+#include "gdr2_reader.hpp"
+#include "replay_guide_policy.hpp"
+#include "route_safety_policy.hpp"
+#include "orb_buffer_policy.hpp"
+#include "wave_rescue_policy.hpp"
+#include "player_input_state.hpp"
+#include "input_override_policy.hpp"
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace fmt { template <typename... Args> std::string format(char const*, Args const&...) { return "formatted diagnostic"; } }
+int logs = 0;
+template <typename... Args> void say(char const*, Args const&...) { ++logs; }
+constexpr float TICK = 0.25f;
+constexpr int MAX_TICKS = 24000, LOOKAHEAD_TAIL = 12;
+int st(int n) { return n; }
+struct CCPoint { float x = 0.f, y = 0.f; };
+struct Size { float width = 2.f, height = 2.f; };
+struct Rect {
+    CCPoint origin; Size size;
+    bool intersectsRect(Rect const& r) const {
+        return origin.x < r.origin.x + r.size.width && origin.x + size.width > r.origin.x &&
+            origin.y < r.origin.y + r.size.height && origin.y + size.height > r.origin.y;
+    }
+};
+struct GameObject { Rect rect; Rect getObjectRect() const { return rect; } } orb;
+struct Contacts {
+    std::set<GameObject*> objects;
+    unsigned count() const { return static_cast<unsigned>(objects.size()); }
+    bool containsObject(GameObject* o) const { return objects.contains(o); }
+};
+enum class PlayerButton { Jump = 1 };
+struct PlayerObject {
+    bool m_isDart = false, m_isShip = false, m_isBird = false, m_isSwing = false, m_isRobot = false, m_isSpider = false, m_isBall = false;
+    bool m_isDashing = false, m_isOnGround = false, m_isUpsideDown = false, m_isDead = false;
+    bool m_controlsDisabled = false, m_isGoingLeft = false, m_isSideways = false;
+    float m_playerSpeed = 0.9f, m_vehicleSize = 1.f;
+    double m_yVelocity = 0.0;
+    CCPoint position;
+    std::map<int, bool> m_holdingButtons;
+    Contacts storage;
+    Contacts* m_touchingRings = &storage;
+    bool orbHit = false;
+    void pushButton(PlayerButton);
+    void releaseButton(PlayerButton);
+    CCPoint getPosition() const { return position; }
+    Rect getObjectRect() const { return {position, {2.f,2.f}}; }
+    void stopAllActions() {}
+} real1, real2, ghost1, ghost2;
+struct Level { bool m_twoPlayerMode = false; } level;
+struct PlayLayer {
+    struct { uint32_t m_currentProgress = 0; double m_levelTime = 0; bool m_isDualMode = false; } m_gameState;
+    PlayerObject* m_player1 = &real1;
+    PlayerObject* m_player2 = nullptr;
+    Level* m_level = &level;
+    bool m_isPlatformer = false, m_isPracticeMode = true;
+    void* m_startPosObject = nullptr;
+} layer;
+struct GameManager {
+    PlayLayer* m_playLayer = &layer;
+    static GameManager* get() { static GameManager manager; return &manager; }
+};
+
+@QUEUED_INPUT@
+@REPLAY_GUIDE@
+@GUIDE_PREDICTION@
+
+struct Buffer {
+    PlayerObject* ghost1 = &::ghost1; PlayerObject* ghost2 = &::ghost2;
+    bool simulating = false, ghostMissingLogged = false, ghostDied = false, ghostHitPortal = false;
+    bool waveGravityChanged = false, secondInputFired = false, rejectPortalSafety = false;
+    int firstOrbTick = -1, lastFirstOrbTick = -1, lastOrbTick = -1, orbUsedTick = -1;
+    GameObject* firstOrb = nullptr; GameObject* usedOrb = nullptr;
+    float runYRange = 0.f, firstStep = 1.f, tickLength = TICK, ghostShiftX = 0.f;
+    bool ignoreTouching = false, haveRealRect = false;
+    Rect realRect1, realRect2, coreRect1, coreRect2;
+    std::unordered_set<GameObject*> harmless, orbsUsed;
+    bool held1 = false, held2 = false, auto1 = false, auto2 = false;
+    int autoAt1 = -1, autoAt2 = -1;
+    bool touchedOrb = false, waveV46 = false, skipPress = false;
+    bool captureKiller = false, baseTouchedDown = false, fullOrbHorizon = false;
+    int baseTouchTick = -1, simTick = 0, retapAt = -1, runOrbs = 0, runHarmless = 0;
+    long simRuns = 0, simTicks = 0;
+    std::vector<CCPoint>* recordPath = nullptr;
+    bool orbClick = true, assumeOrbs = true, trackMovers = false, sawMover = false, avoidMovers = false, predictMovers = false;
+    bool temporaryBypass = false, enabled = true, practiceOnly = false;
+    bool realInput = false, appliedInput = false, isPlayer1 = true;
+    bool shipBuffer = true, train = false, lowLatency = false, orbAlign = true, orbQueue = false;
+    int ticksAll = 64, orbWindow = 64, groundHorizon = 130, sinceInput = 999, shift = 0, releaseShift = 0;
+    bool autoRelease = false, robotAutoRelease = false, dashAutoRelease = false, autoReleased = false, autoDash = false, autoNormalRuns = false;
+    int autoWindow = 6, rapid = 0, shipTapStreak = 0;
+    bool shipStraight = false;
+    double budgetMs = 1000.0;
+    std::deque<QueuedInput> queue;
+    orb_buffer_policy::PendingActivation<GameObject> orbPending;
+} buf;
+std::optional<GuidePrediction> guidePrediction;
+std::chrono::steady_clock::time_point clickStart;
+std::vector<int> movers;
+int restores = 0, saves = 0;
+std::vector<std::pair<double,bool>> liveEvents;
+std::vector<std::pair<int,bool>> ghostEvents;
+struct Scenario {
+    int dieAt = -1, portalAt = -1, groundFrom = 8, groundUntil = 10000;
+    int holdDiesAt = -1, releaseDiesAt = -1;
+    int mustPressAt = -1, requirePressBy = -1;
+    bool shiftedHoldSurvives = false, shiftedReleaseDies = false, autoOrbWouldSave = false;
+} scenario;
+
+void PlayerObject::pushButton(PlayerButton) {
+    m_holdingButtons[1] = true;
+    if (this == &ghost1) ghostEvents.emplace_back(buf.simTick, true);
+    if (buf.simTick == scenario.mustPressAt) orbHit = true;
+}
+void PlayerObject::releaseButton(PlayerButton) {
+    m_holdingButtons[1] = false;
+    if (this == &ghost1) ghostEvents.emplace_back(buf.simTick, false);
+}
+void copyState(PlayerObject* g, PlayerObject* p) { *g = *p; g->storage = *p->m_touchingRings; g->m_touchingRings = &g->storage; }
+GameObject* firstContactOrb(PlayerObject* p) { return p && p->m_touchingRings->count() ? &orb : nullptr; }
+Rect coreOf(Rect r) { return r; }
+bool isFlying(PlayerObject* p) { return p && (p->m_isDart || p->m_isBird || p->m_isSwing); }
+void collectMovers(PlayLayer*) {}
+void placeMovers(int) {}
+void advanceGhost(PlayerObject* p, float dt) {
+    p->position.x += dt;
+    p->m_isOnGround = buf.simTick >= scenario.groundFrom && buf.simTick < scenario.groundUntil;
+}
+void checkGhost(PlayLayer*, PlayerObject* p, float) {
+    bool held = player_input_state::jumpHeld(p);
+    if (buf.simTick == scenario.dieAt) buf.ghostDied = true;
+    if (buf.simTick == scenario.portalAt) buf.ghostHitPortal = true;
+    if (held && buf.simTick == scenario.holdDiesAt && !(scenario.shiftedHoldSurvives && buf.ghostShiftX != 0.f)) buf.ghostDied = true;
+    if (!held && buf.simTick == scenario.releaseDiesAt) buf.ghostDied = true;
+    if (!held && scenario.shiftedReleaseDies && buf.ghostShiftX != 0.f && buf.simTick == 20) buf.ghostDied = true;
+    if (scenario.autoOrbWouldSave && buf.orbClick) p->orbHit = true;
+    if (buf.simTick == scenario.requirePressBy && !p->orbHit) buf.ghostDied = true;
+}
+void restoreObjects() { ++restores; }
+void sendButton(PlayLayer*, bool down) {
+    assert(!buf.simulating); // hidden forecasts MUST NOT send a live edge
+    buf.appliedInput = down;
+    real1.m_holdingButtons[1] = down;
+    liveEvents.emplace_back(replay_guide_policy::frame(layer.m_gameState.m_currentProgress, replayGuide.clockMode), down);
+}
+void sweepGhostLayer() {}
+void clickBudget() {}
+int fullFlyerHorizon() { return 80; }
+int fullWaveHorizon(bool mini) { return mini ? 58 : 73; }
+void noteSave(PlayLayer*, int) { ++saves; }
+bool trainInstead(PlayLayer*, int, bool, char const*) { return buf.train; }
+Rect movingRectAfter(GameObject* target, double) { return target->rect; }
+void stopReplayGuide(PlayLayer*, std::string, bool log = true, bool synchronize = true);
+bool staysInTargetOrb(PlayerObject*, GameObject*, float stepFraction = 1.f);
+
+@PRODUCTION_FUNCTIONS@
+
+void reset() {
+    buf = {}; replayGuide = {}; guidePrediction.reset();
+    real1 = {}; real1.m_touchingRings = &real1.storage;
+    real2 = {}; real2.m_touchingRings = &real2.storage;
+    ghost1 = {}; ghost1.m_touchingRings = &ghost1.storage;
+    ghost2 = {}; ghost2.m_touchingRings = &ghost2.storage;
+    layer = {}; level = {}; scenario = {};
+    liveEvents.clear(); ghostEvents.clear(); movers.clear(); restores = saves = logs = 0;
+    clickStart = std::chrono::steady_clock::now();
+}
+void startGuide(std::vector<gdr2::Input> inputs = {{10,1,false,true},{20,1,false,false},{40,1,false,true},{50,1,false,false}}) {
+    replayGuide.replay.emplace(); replayGuide.replay->inputs = std::move(inputs);
+    replayGuide.replay->player1Inputs = replayGuide.replay->inputs.size();
+    replayGuide.enabled = true;
+    replayGuide.cursor.reset(replayGuide.replay->inputs, 0, 0, false, false);
+    replayGuide.clock.ready = true; replayGuide.clock.tps = 240.0;
+}
+void setFrame(int frame) { layer.m_gameState.m_currentProgress = static_cast<uint32_t>(frame * 2); layer.m_gameState.m_levelTime = frame / 240.0; }
+bool physical(bool down, float mid = 0.f) {
+    buf.realInput = down;
+    buf.firstStep = 1.f - mid;
+    clickStart = std::chrono::steady_clock::now();
+    auto intercepted = interceptReplayGuide(&layer, &real1, nullptr, false, down, mid, real1.m_isDart, false);
+    if (intercepted && !*intercepted) sendButton(&layer, down);
+    buf.firstStep = 1.f;
+    return intercepted.value_or(false);
+}
+int plainSimulation(int horizon = 130, int delay = 0, bool down = true) {
+    SimEnd end;
+    int ret = simulate(&layer, &real1, nullptr, false, delay, down, horizon, -1, horizon, &end);
+    assert(!buf.simulating && restores > 0);
+    return ret;
+}
+int main() {
+    int passed = 0;
+    reset(); scenario.dieAt = 70; buf.captureKiller = true;
+    assert(plainSimulation() == 70 && buf.baseTouchedDown && buf.baseTouchTick == 9); ++passed;
+    reset(); scenario.groundUntil = 40; scenario.dieAt = 70;
+    assert(plainSimulation() == 70); ++passed; // harmless landing -> void after leaving platform
+    reset(); real1.m_isSpider = true; scenario.groundFrom = 0; scenario.dieAt = 70;
+    assert(plainSimulation() == 70); ++passed; // standing 20 ticks is NOT the entire route
+    reset(); real1.m_isBall = true; scenario.dieAt = 80;
+    assert(plainSimulation() == 80); ++passed;
+    reset(); real1.m_isBird = true; scenario.dieAt = 85;
+    assert(plainSimulation() == 85); ++passed;
+    reset(); assert(plainSimulation() == 130); ++passed;
+
+    reset(); startGuide(); setFrame(7);
+    assert(physical(true) && buf.queue.size() == 1 && buf.queue.front().guideFrame == 10);
+    assert(liveEvents.empty() && saves == 1 && !guidePrediction && buf.orbClick);
+    assert(ghostEvents == (std::vector<std::pair<int,bool>>{{3,true},{13,false},{33,true},{43,false}}));
+    for (int i = 8; i <= 10; ++i) { setFrame(i); deliverPending(&layer, &real1); }
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{10,true}}));
+    assert(buf.queue.empty() && buf.appliedInput); ++passed;
+    // No physical release, no generated release, even though the ghost used one.
+    for (int i = 11; i <= 25; ++i) { setFrame(i); deliverPending(&layer, &real1); }
+    assert(liveEvents.size() == 1 && buf.appliedInput); ++passed;
+    observeReplayGuide(&layer);
+    assert(!replayGuide.cursor.running && liveEvents.size() == 1); ++passed;
+
+    reset(); startGuide(); setFrame(7); assert(physical(true));
+    setFrame(8); ghostEvents.clear(); assert(physical(false));
+    // When the release arrives before the pending press fires, its forecast MUST
+    // include that earlier queued press too (not simulate only the release).
+    assert(ghostEvents == (std::vector<std::pair<int,bool>>{{2,true},{12,false},{32,true},{42,false}}));
+    for (int i = 9; i <= 20; ++i) { setFrame(i); deliverPending(&layer, &real1); }
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{10,true},{20,false}}));
+    assert(buf.queue.empty() && !buf.appliedInput); ++passed;
+
+    reset(); startGuide({{10,1,false,true},{10,1,false,false}}); setFrame(7);
+    assert(physical(true)); setFrame(8); assert(physical(false));
+    setFrame(10); deliverPending(&layer, &real1);
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{10,true},{10,false}})); ++passed;
+
+    reset(); startGuide(); setFrame(7); buf.firstStep = 0.6f;
+    assert(physical(true, 0.4f));
+    assert(ghostEvents.front() == (std::pair<int,bool>{3,true}));
+    setFrame(9); deliverPending(&layer, &real1); assert(liveEvents.empty());
+    setFrame(10); deliverPending(&layer, &real1); assert(liveEvents.front().first == 10); ++passed;
+
+    reset(); startGuide(); setFrame(7); scenario.mustPressAt = 3; scenario.requirePressBy = 70;
+    assert(physical(true)); // exact recorded orb press survives after the harmless landing
+    assert(replayGuide.cursor.running && buf.queue.front().guideFrame == 10); ++passed;
+    reset(); startGuide(); setFrame(7); scenario.dieAt = 70;
+    assert(!physical(true) && !replayGuide.cursor.running && buf.queue.empty()); ++passed;
+    assert(liveEvents == (std::vector<std::pair<double,bool>>{{7,true}})); // bad guide passes the player's edge; no invented replacement
+
+    reset(); startGuide(); setFrame(7); assert(physical(true));
+    setFrame(8); assert(!physical(true));
+    assert(!replayGuide.cursor.running && buf.queue.empty() && liveEvents.size() == 1); ++passed; // wrong edge never skips the recorded release
+    reset(); startGuide(); setFrame(0); buf.ticksAll = buf.orbWindow = 4;
+    assert(!physical(true) && !replayGuide.cursor.running && buf.queue.empty()); ++passed;
+    reset(); startGuide(); setFrame(7); buf.train = true;
+    assert(!physical(true) && buf.queue.empty() && liveEvents.size() == 1); ++passed;
+    reset(); startGuide(); setFrame(7); replayGuide.clock.tps = 288;
+    assert(!physical(true) && buf.queue.empty() && !replayGuide.cursor.running); ++passed;
+
+    reset(); startGuide(); setFrame(7); assert(physical(true));
+    assert(input_override_policy::setActive(buf, true));
+    replayGuide.cursor.suspend("Restart to re-arm");
+    setFrame(10); deliverPending(&layer, &real1);
+    assert(buf.queue.empty() && liveEvents.empty()); ++passed; // silent bypass cannot replay a pending guide edge
+    reset(); startGuide(); setFrame(7); assert(physical(true));
+    real1.m_isShip = true; buf.shipBuffer = false;
+    setFrame(10); observeReplayGuide(&layer); deliverPending(&layer, &real1);
+    assert(buf.queue.empty() && !replayGuide.cursor.running && liveEvents.size() == 1 && buf.appliedInput); ++passed; // follows physical hold, no stale guided timing
+
+    reset(); startGuide(); setFrame(15); buf.appliedInput = true; replayGuide.checkpointRestore = true;
+    resetReplayGuideAttempt(&layer); assert(replayGuide.cursor.running && replayGuide.cursor.next == 1); ++passed;
+    buf.appliedInput = false; resetReplayGuideAttempt(&layer); assert(!replayGuide.cursor.running); ++passed;
+    reset(); startGuide(); layer.m_startPosObject = &orb;
+    resetReplayGuideAttempt(&layer); assert(!replayGuide.cursor.running && replayGuide.enabled); ++passed;
+
+    // Actual auto-release function: all its gates and both margin probes, not
+    // just the extracted acceptance predicate.
+    auto prepareAuto = [] {
+        reset(); real1.m_isDart = true; real1.m_holdingButtons[1] = true;
+        buf.realInput = buf.appliedInput = true; buf.autoRelease = true;
+        scenario.holdDiesAt = 3;
+    };
+    prepareAuto(); scenario.releaseDiesAt = 20;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed;
+    prepareAuto(); tryAutoRelease(&layer, &real1);
+    assert(liveEvents.size() == 1 && !liveEvents[0].second && buf.autoReleased); ++passed;
+    prepareAuto(); scenario.shiftedHoldSurvives = true;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed;
+    prepareAuto(); scenario.shiftedReleaseDies = true;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed;
+    prepareAuto(); scenario.portalAt = 20;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed;
+    prepareAuto(); buf.train = true;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && buf.simRuns == 0); ++passed;
+    prepareAuto(); startGuide();
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && buf.simRuns == 0); ++passed;
+    prepareAuto(); buf.temporaryBypass = true;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && buf.simRuns == 0); ++passed;
+    prepareAuto(); scenario.requirePressBy = 20; scenario.autoOrbWouldSave = true;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed; // can't justify release with an imagined orb
+
+    reset(); startGuide(); setFrame(7); buf.budgetMs = -1;
+    assert(!physical(true) && buf.queue.empty() && !guidePrediction && !buf.simulating); ++passed;
+    std::cout << "main runtime regressions: " << passed << " scenarios passed\n";
+}

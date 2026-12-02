@@ -1,4 +1,4 @@
-// Click Before Frames v2.100 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.101 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -27,6 +27,9 @@
 #include "attempt_state.hpp"
 #include "level_memory_policy.hpp"
 #include "moving_object_policy.hpp"
+#include "gdr2_reader.hpp"
+#include "replay_guide_policy.hpp"
+#include "route_safety_policy.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/binding/GameToolbox.hpp>
 #include <Geode/binding/GJEffectManager.hpp>
@@ -42,6 +45,8 @@
 #include <Geode/modify/EndLevelLayer.hpp>
 #include <Geode/ui/GeodeUI.hpp>
 #include <Geode/ui/Popup.hpp>
+#include <Geode/utils/async.hpp>
+#include <Geode/utils/file.hpp>
 #include <map>
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/RingObject.hpp>
@@ -74,7 +79,6 @@ namespace {
     constexpr int HOOK_PRIORITY = -1000000;
     constexpr float TICK = 0.25f;
     constexpr size_t PANEL_LINES = 8;
-    constexpr int SPIDER_LAND = 20;  // v2.15: ticks on a surface after a spider input = safe (v2.81: 12 -> 20, spikes just past the landing were unseen)
     constexpr int SPAM_STREAK = 3;  // this many fast inputs in a row = wave spam
     // v2.87: an orb re-time in a mode without the fully-safe rule must at least push the crash
     // this far out (2 frames) to count as a save.
@@ -171,6 +175,8 @@ namespace {
     struct QueuedInput {
         int ticksLeft;
         bool down;
+        double guideFrame = -1.0; // absolute replay clock; only matching physical edges get queued
+        size_t guideIndex = 0;
     };
 
     struct ObjSnapshot {
@@ -354,6 +360,29 @@ namespace {
         std::vector<ObjSnapshot> snapshots;
     } buf;
 
+    struct ReplayGuide {
+        std::optional<gdr2::Replay> replay;
+        replay_guide_policy::Cursor cursor;
+        replay_guide_policy::Clock clock;
+        replay_guide_policy::ClockMode clockMode = replay_guide_policy::ClockMode::PhysicsTicks;
+        bool enabled = false; // session opt-in; importing never switches input control on
+        std::string sourceName;
+        bool checkpointRestore = false;
+        bool loading = false;
+        int offset = 0; // live target frame = recorded frame + offset
+        uint64_t levelSerial = 0, requestSerial = 0;
+    } replayGuide;
+
+    struct GuidePrediction {
+        replay_guide_policy::Forecast timing;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    std::optional<GuidePrediction> guidePrediction; // hidden simulation ONLY, never live playback
+
+    void stopReplayGuide(PlayLayer* layer, std::string reason, bool log = true, bool synchronize = true);
+    void resetReplayGuideAttempt(PlayLayer* layer);
+    void openReplayGuideMenu();
+
     std::string stageText();
     void invalidateMovingPrediction();
     void clearMovingPrediction();
@@ -488,6 +517,7 @@ namespace {
     }
 
     void resetPending() {
+        if (replayGuide.cursor.running) replayGuide.cursor.suspend("Input sequence reset; restart to re-arm");
         buf.queue.clear();
         buf.orbQueue = false;
         buf.orbPending.clear();
@@ -656,6 +686,10 @@ namespace {
         text += fmt::format("auto-release: wave {} robot {} dash {} normal runs {} window {} | movers: avoid {} predict {}\n",
             buf.autoRelease, buf.robotAutoRelease, buf.dashAutoRelease, buf.autoNormalRuns, buf.autoWindow, buf.avoidMovers,
             buf.predictMovers);
+        text += fmt::format("GDR2: loaded {} armed {} running {} offset {} clock {} | {}\n",
+            replayGuide.replay.has_value(), replayGuide.enabled, replayGuide.cursor.running, replayGuide.offset,
+            replayGuide.clockMode == replay_guide_policy::ClockMode::PhysicsTicks ? "standard" : "raw",
+            replayGuide.cursor.reason);
         text += fmt::format("debug: drift check {} | path view {} | perf log {} | death log {} | ignore touching {}\n", buf.driftCheck,
             buf.showPath, buf.perfLog, buf.deathLog, buf.ignoreTouching);
         text += fmt::format("explain inputs {} | low latency {} | cbf sync {}{}\n", buf.explain, buf.lowLatency, buf.cbfSync,
@@ -690,6 +724,16 @@ namespace {
     }
 
     void dropGhosts() {
+        ++replayGuide.levelSerial;
+        ++replayGuide.requestSerial;
+        replayGuide.replay.reset();
+        replayGuide.sourceName.clear();
+        replayGuide.enabled = replayGuide.loading = false;
+        replayGuide.cursor = {};
+        replayGuide.clock.reset();
+        replayGuide.offset = 0;
+        replayGuide.clockMode = replay_guide_policy::ClockMode::PhysicsTicks;
+        guidePrediction.reset();
         for (auto** g : { &buf.ghost1, &buf.ghost2 }) {
             if (*g) {
                 (*g)->removeFromParentAndCleanup(true);
@@ -1316,6 +1360,75 @@ namespace {
         ++drift.index;
     }
 
+    double replayFrame(PlayLayer* layer) {
+        return replay_guide_policy::frame(layer->m_gameState.m_currentProgress, replayGuide.clockMode);
+    }
+
+    bool hasGuidedQueue() {
+        return !buf.queue.empty() && buf.queue.front().guideFrame >= 0.0;
+    }
+
+    void stopReplayGuide(PlayLayer* layer, std::string reason, bool log, bool synchronize) {
+        bool wasRunning = replayGuide.cursor.running;
+        bool queued = hasGuidedQueue();
+        replayGuide.cursor.suspend(std::move(reason));
+        if (queued) {
+            resetPending();
+            // Cancel only events the player actually supplied. Never replay the
+            // macro's missed edges, or leave an old guided release waiting.
+            if (synchronize && layer && layer->m_player1 && !layer->m_player1->m_isDead && buf.appliedInput != buf.realInput)
+                sendButton(layer, buf.realInput);
+        }
+        if (log && wasRunning) say("GDR2 guide paused: {}", replayGuide.cursor.reason);
+    }
+
+    void resetReplayGuideAttempt(PlayLayer* layer) {
+        replayGuide.clock.reset();
+        if (!replayGuide.enabled || !replayGuide.replay || !layer || !layer->m_player1) return;
+        if (layer->m_startPosObject) {
+            replayGuide.cursor.suspend("Start position has no verified replay clock; use a run from zero");
+            return;
+        }
+        auto const& inputs = replayGuide.replay->inputs;
+        replayGuide.cursor.reset(inputs, replayFrame(layer), replayGuide.offset, buf.appliedInput, replayGuide.checkpointRestore);
+        // A startpos utility that resets progress to zero but teleports level time
+        // must not attach the first recorded click to a completely different spot.
+        if (!replayGuide.checkpointRestore && layer->m_gameState.m_levelTime > 0.1 && layer->m_gameState.m_currentProgress < 4)
+            replayGuide.cursor.suspend("Unverified start clock; restart from zero");
+    }
+
+    bool replayGuideContext(PlayLayer* layer) {
+        if (!layer || !layer->m_player1 || !replayGuide.enabled || !replayGuide.replay || !buf.enabled || buf.temporaryBypass ||
+            (buf.practiceOnly && !layer->m_isPracticeMode) || layer->m_isPlatformer || !layer->m_level || layer->m_level->m_twoPlayerMode)
+            return false;
+        bool dual = layer->m_gameState.m_isDualMode && layer->m_player2;
+        return buf.shipBuffer || !(layer->m_player1->m_isShip || (dual && layer->m_player2->m_isShip));
+    }
+
+    void observeReplayGuide(PlayLayer* layer) {
+        if (!replayGuide.enabled || !replayGuide.replay || !replayGuide.cursor.running) return;
+        if (!replayGuideContext(layer)) {
+            // Transient override transitions are silent, including in the guide.
+            stopReplayGuide(layer, "Restart to re-arm", !buf.temporaryBypass);
+            return;
+        }
+        if (!replayGuide.clock.observe(layer->m_gameState.m_currentProgress, layer->m_gameState.m_levelTime)) {
+            stopReplayGuide(layer, "Replay clock moved backwards without a native restore");
+            return;
+        }
+        if (replayGuide.clock.ready && !replay_guide_policy::ratesMatch(replayGuide.replay->tps, replayGuide.clock.tps)) {
+            stopReplayGuide(layer, fmt::format("TPS mismatch: replay {:g}, game {:.1f}", replayGuide.replay->tps, replayGuide.clock.tps));
+            return;
+        }
+        if (replayGuide.cursor.next >= replayGuide.replay->inputs.size() && !hasGuidedQueue()) {
+            stopReplayGuide(layer, "End of recorded inputs", false);
+            return;
+        }
+        auto unit = replay_guide_policy::unitsPerStep(replayGuide.clockMode);
+        if (replayGuide.cursor.expired(replayGuide.replay->inputs, replayFrame(layer), replayGuide.offset, unit))
+            stopReplayGuide(layer, "A recorded input was missed; no catch-up inputs will be played");
+    }
+
     // v2.13 level memory. Each level is cut into half-block slices along x. Every buffer
     // decision is remembered at the slice where it was made, and ~0.4 s later it is
     // scored: still alive = it worked, died = it didn't. Over your runs this learns, per
@@ -1642,6 +1755,17 @@ namespace {
         buf.lastFirstOrbTick = -1;
         buf.runYRange = 0.f;
 
+        auto guidedRun = guidePrediction; // each candidate starts at the SAME future input
+        struct GuideSimGuard {
+            bool orb = buf.orbClick;
+            int retap = buf.retapAt;
+            explicit GuideSimGuard(bool guided) {
+                if (guided) { buf.orbClick = false; buf.retapAt = -1; }
+            }
+            ~GuideSimGuard() { buf.orbClick = orb; buf.retapAt = retap; }
+        } guideSimGuard(guidedRun.has_value());
+        if (guidedRun) releaseAfter = -1; // use recorded releases, not a guessed tap length
+
         bool second = dual && buf.ghost2 && p2;
         buf.haveRealRect = buf.ignoreTouching;
         buf.harmless.clear();
@@ -1685,7 +1809,7 @@ namespace {
         bool waveRun = p1->m_isDart || (second && p2->m_isDart);
         bool upside1 = buf.ghost1->m_isUpsideDown;
         bool upside2 = second && buf.ghost2->m_isUpsideDown;
-        if (buf.waveV46 && waveRun && delay > 0 && !buf.skipPress) {
+        if (buf.waveV46 && waveRun && delay > 0 && !buf.skipPress && !guidedRun) {
             pressGhost(buf.ghost1, !down);
             if (second) {
                 pressGhost(buf.ghost2, !down);
@@ -1702,25 +1826,20 @@ namespace {
         //  The ghost now simply mirrors the real player's button state, except in wave,
         //  which keeps the v4.6 behaviour above.)
 
-        bool flying = isFlying(p1) || (dual && p2 && isFlying(p2));
-        bool spiderRun = buf.spiderSmart && (p1->m_isSpider || (second && p2->m_isSpider));
-        // v2.40: a UFO that lands on something has finished its flap, like a cube jump
-        bool ufoRun = buf.ufoSmart && (p1->m_isBird || (second && p2->m_isBird));
-        // v2.45 ball: a flip in a tight corridor can land after only a few ticks, and a ball
-        // often lands right next to a spike on the new surface, so short flips count as
-        // landings and the landing has to last longer before the flip is called safe.
-        bool ballRun = buf.ballSmart && (p1->m_isBall || (second && p2->m_isBall));
         int total = delay + horizon;
         int survived = 0;
-        int airTicks = 0;
-        int groundTicks = 0;
-        int landedAt = -1;  // v2.92: tick the landing rule was satisfied (see below)
+        bool wasAirborne = false;
         int tick = 0;
         bool died = false;
         bool safe = false;
+        bool aborted = false;
 
         collectMovers(layer);
         for (; tick < total; ++tick) {
+            if (guidedRun && tick % 16 == 0 && std::chrono::steady_clock::now() > guidedRun->deadline) {
+                aborted = true;
+                break;
+            }
             buf.simTick = tick;
             // v2.26: orb auto-clicks that wait a few ticks into the orb fire here, if the
             // ghost is still inside an orb by then.
@@ -1736,11 +1855,18 @@ namespace {
                 }
                 buf.autoAt2 = -2;
             }
-            if (tick == delay && !buf.skipPress) {
+            if (tick == delay && !buf.skipPress && !guidedRun) {
                 pressGhost(buf.ghost1, down);
                 if (second) {
                     pressGhost(buf.ghost2, down);
                 }
+            }
+            if (guidedRun && !guidedRun->timing.through(tick, [&](bool held) {
+                    pressGhost(buf.ghost1, held);
+                    if (second) pressGhost(buf.ghost2, held);
+                })) {
+                aborted = true;
+                break;
             }
             if (buf.retapAt >= 0) {
                 // v2.15: a second tap (let go, press, let go): "flip back" for the spider
@@ -1838,52 +1964,16 @@ namespace {
             if (survived >= stopAt) {
                 break;
             }
-            // v2.96: the longer orb look-ahead must actually run. A landing used to
-            // end both the no-press probe and orb scoring early, hiding later orbs / hazards.
-            if (buf.fullOrbHorizon || (flying && !ufoRun)) {
-                continue;
-            }
-
+            // Landing is an observation, NOT a proof that the route is safe.
+            // Continue the requested horizon across harmless platforms, subsequent
+            // drops and spikes. Previously 2 grounded ticks + a short tail (or
+            // 20 standing spider ticks) could return the entire horizon as safe.
             bool grounded = buf.ghost1->m_isOnGround && (!second || buf.ghost2->m_isOnGround);
-            if (grounded && airTicks > 0 && buf.captureKiller) {
+            wasAirborne = wasAirborne || !grounded;
+            if (grounded && wasAirborne && buf.captureKiller) {
                 buf.baseTouchedDown = true;
-                if (buf.baseTouchTick < 0) {
-                    buf.baseTouchTick = survived;
-                }
+                if (buf.baseTouchTick < 0) buf.baseTouchTick = survived;
             }
-            if (!grounded) {
-                ++airTicks;
-                groundTicks = 0;
-                continue;
-            }
-            // v2.15 spider: a flip is a teleport with no air time, so the cube's "was in the
-            // air, then landed" never happened and every spider run went the full 130 ticks
-            // into obstacles that need your next click. Now: standing on a surface for
-            // SPIDER_LAND ticks after the input = the flip is done and safe.
-            if (spiderRun) {
-                if (++groundTicks >= st(SPIDER_LAND)) {
-                    safe = true;
-                    break;
-                }
-                continue;
-            }
-            if (airTicks < st(ballRun ? 2 : 6)) {
-                continue;
-            }
-            if (groundTicks > st(ballRun ? 16 : 2)) {  // v2.81: ball 8 -> 16t of roll before a flip counts as safe
-                // v2.92: landing does not instantly mean safe. The run used to break here, so a
-                // click that landed on / right next to a hazard counted as a save as soon as the
-                // ghost had a few grounded ticks - "it thinks every click I do is safe". Keep
-                // stepping a few frames past the landing so a death just after it still counts.
-                if (landedAt < 0) {
-                    landedAt = tick;
-                }
-                if (tick - landedAt >= st(LOOKAHEAD_TAIL)) {
-                    safe = true;
-                    break;
-                }
-            }
-            ++groundTicks;
         }
 
         if (!movers.empty()) {
@@ -1894,7 +1984,7 @@ namespace {
 
         // Died or hit an unsimulated portal before the delayed input even fired:
         // longer delays can't do better, stop searching.
-        if ((died || buf.ghostHitPortal) && tick < delay) {
+        if (aborted || ((died || buf.ghostHitPortal) && tick < delay)) {
             *end = SimEnd::StopSearch;
         }
         buf.runOrbs = static_cast<int>(buf.orbsUsed.size());
@@ -3111,6 +3201,103 @@ namespace {
         return true;
     }
 
+    // Returns no value when ordinary predictive buffering should handle the edge.
+    // A guide consumes ONLY the next recorded edge, in order; it never scans ahead
+    // for a convenient same-direction click and never generates an absent release.
+    std::optional<bool> interceptReplayGuide(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,
+        bool down, float midTick, bool anyWave, bool mini) {
+        if (!replayGuideContext(layer) || !replayGuide.cursor.running) return std::nullopt;
+        auto passAndPause = [&](std::string reason) -> std::optional<bool> {
+            stopReplayGuide(layer, std::move(reason), true, false);
+            buf.appliedInput = down;
+            return false;
+        };
+        if (!replayGuide.clock.ready)
+            return passAndPause("Input arrived before the replay clock was verified; restart to re-arm");
+        if (!replay_guide_policy::ratesMatch(replayGuide.replay->tps, replayGuide.clock.tps))
+            return passAndPause("Game TPS differs from the recording");
+        auto const& inputs = replayGuide.replay->inputs;
+        double unit = replay_guide_policy::unitsPerStep(replayGuide.clockMode);
+        double step = unit * replayGuide.clock.stepFrames;
+        if (!(step >= 0.25 && step <= 16.0)) return passAndPause("Unverified native step size");
+        double now = replayFrame(layer) + midTick * step;
+        int cap = st(buf.ticksAll);
+        if (buf.lowLatency) cap = std::min(cap, st(4));
+        // Guided edges obey the F6 stage, including releases. They are never
+        // silently shifted further by an orb-search or queued-rhythm heuristic.
+        auto match = replayGuide.cursor.match(inputs, now, replayGuide.offset, down, cap * step, unit);
+        using Kind = replay_guide_policy::MatchKind;
+        if (match.kind == Kind::Finished) {
+            stopReplayGuide(layer, "End of recorded inputs", false, false);
+            return std::nullopt;
+        }
+        if (match.kind == Kind::Mismatch) return passAndPause("Physical edge differs from the next recorded edge");
+        if (match.kind == Kind::Missed) return passAndPause("Recorded edge was already missed; late inputs cannot be rewound");
+        if (match.kind == Kind::TooEarly) return passAndPause("Input is earlier than the configured buffering window");
+        if (match.kind != Kind::Delay && match.kind != Kind::Immediate) return std::nullopt;
+        if (buf.queue.size() >= 1024) return passAndPause("Pending physical-input limit reached");
+        if (match.kind == Kind::Immediate) {
+            replayGuide.cursor.consume(match);
+            if (hasGuidedQueue()) {
+                buf.queue.push_back({ 0, down, match.target, match.index });
+                return true; // preserve the previous physical edge, including same-frame taps
+            }
+            buf.appliedInput = down;
+            return false;
+        }
+
+        replay_guide_policy::Forecast forecast { inputs, hasGuidedQueue() ? buf.queue.front().guideIndex : match.index,
+            replayGuide.offset, now, step, buf.firstStep };
+        int delay = forecast.delayFor(match.target);
+        if (std::abs(forecast.frameAt(delay) - match.target) > 0.0001)
+            return passAndPause("Recorded substep is not reachable at the current native step size");
+        int horizon = std::max(st(240), anyWave ? fullWaveHorizon(mini) :
+            (isFlying(p1) || (p2 && isFlying(p2))) ? fullFlyerHorizon() : st(std::clamp(buf.groundHorizon, 48, 240)));
+        // Look through at least the following recorded press when it is nearby:
+        // a harmless landing before that press is not the end of the route.
+        for (size_t i = match.index + 1; i < inputs.size(); ++i) {
+            if (inputs[i].down) {
+                auto until = static_cast<double>(inputs[i].frame) + replayGuide.offset - match.target;
+                int future = static_cast<int>(std::ceil(std::clamp(until / step, 0.0, static_cast<double>(st(480)))));
+                horizon = std::max(horizon, std::min(st(480), future + st(LOOKAHEAD_TAIL)));
+                break;
+            }
+        }
+        struct PredictionScope {
+            bool skip = buf.skipPress;
+            bool track = buf.trackMovers;
+            ~PredictionScope() { guidePrediction.reset(); buf.skipPress = skip; buf.trackMovers = track; }
+        } scope;
+        guidePrediction = GuidePrediction { forecast, clickStart +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(buf.budgetMs)) };
+        buf.skipPress = false;
+        buf.sawMover = false;
+        buf.trackMovers = buf.avoidMovers || buf.predictMovers;
+        SimEnd end;
+        int ret = simulate(layer, p1, p2, dual, delay, down, horizon, -1, horizon, &end);
+        bool portal = buf.ghostHitPortal;
+        if (end == SimEnd::StopSearch || ret < horizon)
+            return passAndPause("Recorded timing did not clear the reachable forecast (or prediction budget)");
+        if (buf.avoidMovers && buf.sawMover)
+            return passAndPause("Moving-object guard rejected this forecast");
+        if (trainInstead(layer, delay, down, "GDR2")) {
+            replayGuide.cursor.consume(match);
+            buf.appliedInput = down;
+            return false;
+        }
+        replayGuide.cursor.consume(match);
+        // No rhythm shift, fake tap length, learned timing, or automatic release:
+        // each press AND release has its own absolute target and physical source.
+        buf.shift = buf.releaseShift = 0;
+        buf.orbQueue = false;
+        buf.orbPending.clear();
+        buf.queue.push_back({ delay, down, match.target, match.index });
+        noteSave(layer, delay);
+        say("GDR2 {} -> frame {:.1f} (+{}t){}", down ? "press" : "release", match.target, delay,
+            portal ? " (forecast ends at unsupported portal)" : " (recorded future inputs forecast)");
+        return true;
+    }
+
     // v2.51 per-level settings: your switches (v2.59: not the stage, not low latency) are remembered for each level and
     // come back when you open it again. Outside a level (and in levels you haven't changed
     // anything in) the normal settings apply.
@@ -3376,6 +3563,7 @@ namespace {
         if (!input_override_policy::setActive(buf, active)) {
             return;
         }
+        replayGuide.cursor.suspend("Restart to re-arm");
         pending = {};
         forgetPress();
         drift.active = false;
@@ -3462,6 +3650,11 @@ namespace {
             buf.appliedInput = down;
             return false;
         }
+
+        bool guideWave = p1->m_isDart || (p2 && p2->m_isDart);
+        bool guideMini = (p1->m_isDart && p1->m_vehicleSize < 1.f) || (p2 && p2->m_isDart && p2->m_vehicleSize < 1.f);
+        if (auto guided = interceptReplayGuide(layer, p1, p2, dual, down, midTick, guideWave, guideMini))
+            return *guided;
 
         if (down && buf.queue.empty()) {
             buf.releaseShift = 0;
@@ -3912,33 +4105,10 @@ namespace {
             return false;
         }
 
-        // v2.27: a cube / ball press that only crashes after a normal jump would have landed
-        // (~90 ticks) dies to the next obstacle, not this click: no delay helps, so don't
-        // spend the whole time budget searching (it was most of the per-click lag).
+        // A harmless platform does not prove that a later crash belongs to a
+        // different input. Always search a known-dying ground press; the old
+        // late-crash/rolling-gap shortcut could silently skip needed orb routes.
         bool groundPress = down && !anyFlyer && !anyRobot && !anySpider && !anyWave;
-        // v2.63: only once the jump came back down. A long jump (Acheron's first: ~94 ticks in
-        // the air, then onto a spike) crashes late too, and that crash *is* this click's.
-        // v2.79: and only when no delay in range could help anyway. A saving delay has to be
-        // bigger than the time the press-now jump spent rolling on the ground after landing
-        // before it crashed (otherwise the delayed jump has also landed by the crash moment
-        // and dies the same way). So if that gap fits inside the buffer - a big custom /
-        // unlimited stage, or a click that landed just before the spike - the click plausibly
-        // WAS an early click for that obstacle, and the search runs: how early you were is
-        // how much delay it needs. With small stages the old skip still applies (perf).
-        // v2.83: only when the press started on the ground. For a press made while
-        // falling, the first touchdown recorded by the base run can be the landing
-        // that starts the buffered jump - not the landing after it - so rollGap can
-        // include that whole jump and skip exactly the cube clicks buffering is for.
-        int rollGap = buf.baseTouchTick >= 0 ? base - buf.baseTouchTick : base;
-        if (groundPress && grounded && buf.lateCrash > 0 && base >= st(buf.lateCrash) && buf.baseTouchedDown && rollGap >= maxDelay) {
-            if (buf.explain) {
-                say("pass press: crash at {}t is {}t after the jump lands, beyond the {}t buffer (late crash rule)", base, rollGap,
-                    maxDelay);
-            }
-            decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
-            buf.appliedInput = down;
-            return false;
-        }
 
         // History can suggest a delay, never turn buffering off at a position.
         int slice = sliceOf(p1);
@@ -4145,63 +4315,69 @@ namespace {
         refreshPanel();
     }
 
-    // v2.4 wave auto-release (practice mode only): while you hold in wave, check every
-    // tick whether holding crashes within the next `autoWindow` ticks. If it does and
-    // letting go now clearly survives longer, let go for you. Your own release later is
-    // swallowed, and your next press works as normal.
+    // Auto-release is opt-in, and much stricter than delaying a physical edge.
+    // Never replace a hold just because releasing postpones the same death.
     void tryAutoRelease(PlayLayer* layer, PlayerObject* p1) {
-        if (buf.temporaryBypass || (!buf.autoRelease && !buf.robotAutoRelease && !buf.dashAutoRelease) ||
-            buf.autoReleased || layer->m_isPlatformer) {
-            return;
-        }
-        if (!layer->m_isPracticeMode && !buf.autoNormalRuns) {
-            return;
-        }
-        if (!buf.queue.empty() || !buf.realInput || !buf.appliedInput || !buf.isPlayer1 || !buf.ghost1) {
-            return;
-        }
-        if (layer->m_level && layer->m_level->m_twoPlayerMode) {
-            return;
-        }
+        if (buf.temporaryBypass || buf.train || replayGuide.enabled ||
+            (!buf.autoRelease && !buf.robotAutoRelease && !buf.dashAutoRelease) ||
+            buf.autoReleased || layer->m_isPlatformer || (buf.practiceOnly && !layer->m_isPracticeMode)) return;
+        if (!layer->m_isPracticeMode && !buf.autoNormalRuns) return;
+        if (!buf.queue.empty() || !buf.realInput || !buf.appliedInput || !buf.isPlayer1 || !buf.ghost1) return;
+        if (layer->m_level && layer->m_level->m_twoPlayerMode) return;
         bool dual = layer->m_gameState.m_isDualMode && layer->m_player2;
         auto* p2 = dual ? layer->m_player2 : nullptr;
         bool dash = p1->m_isDashing || (p2 && p2->m_isDashing);
         bool wave = !dash && (p1->m_isDart || (p2 && p2->m_isDart));
         bool robot = !dash && !wave && (p1->m_isRobot || (p2 && p2->m_isRobot));
-        if (p1->m_isDead || !((dash && buf.dashAutoRelease) || (wave && buf.autoRelease) || (robot && buf.robotAutoRelease))) {
-            return;
-        }
+        if (p1->m_isDead || !((dash && buf.dashAutoRelease) || (wave && buf.autoRelease) || (robot && buf.robotAutoRelease))) return;
         bool mini = (p1->m_isDart && p1->m_vehicleSize < 1.f) || (p2 && p2->m_isDart && p2->m_vehicleSize < 1.f);
-
         int window = st(std::clamp(buf.autoWindow, 2, 24));
-        buf.sawMover = false;
-        buf.skipPress = true;
-        buf.orbClick = buf.assumeOrbs;
-        SimEnd end;
-        int hold = simulate(layer, p1, p2, dual, 0, true, window, -1, window, &end);
-        buf.skipPress = false;
-        if (hold >= window || buf.ghostHitPortal) {
-            return;
-        }
+        int horizon = wave ? fullWaveHorizon(mini) : st(std::clamp(buf.groundHorizon, 48, 240)) + st(LOOKAHEAD_TAIL);
+        if (dash && (p1->m_isDart || p1->m_isBird || p1->m_isSwing)) horizon = fullFlyerHorizon();
 
-        // v2.12 robot: letting go ends the jump boost; judged like a cube jump (landing = safe).
-        int horizon = wave ? fullWaveHorizon(mini) : st(std::clamp(buf.groundHorizon, 48, 240));
-        if (dash && (p1->m_isDart || p1->m_isBird || p1->m_isSwing)) {
-            horizon = fullFlyerHorizon();
+        clickStart = std::chrono::steady_clock::now();
+        clickBudget();
+        PortalSafetyGuard portalGuard; // an unsupported portal is uncertainty, not permission to release
+        struct AutoProbeScope {
+            bool skip = buf.skipPress, orb = buf.orbClick, track = buf.trackMovers;
+            float shift = buf.ghostShiftX;
+            ~AutoProbeScope() {
+                buf.skipPress = skip; buf.orbClick = orb; buf.trackMovers = track; buf.ghostShiftX = shift;
+            }
+        } scope;
+        buf.sawMover = false;
+        buf.orbClick = false; // do not justify a live release with imaginary later orb clicks
+        buf.trackMovers = buf.avoidMovers || buf.predictMovers;
+        auto probe = [&](bool holding, int length) {
+            SimEnd end;
+            buf.skipPress = holding;
+            int ticks = simulate(layer, p1, p2, dual, 0, holding, length, -1, length, &end);
+            return route_safety_policy::Outcome { ticks, buf.ghostDied, buf.ghostHitPortal, end == SimEnd::StopSearch };
+        };
+        auto hold = probe(true, window);
+        if (!hold.died || hold.portal || hold.aborted || hold.survived >= window) return;
+        if (clickMs() > buf.budgetMs) return;
+        auto release = probe(false, horizon);
+        if (!route_safety_policy::canAutoRelease(hold, release, window, horizon)) return;
+        // Confirm both the imminent danger and the FULL release route slightly
+        // ahead/behind the player. Auto inputs never use the fragile/best-effort
+        // fallbacks that are allowed for an edge the player supplied themselves.
+        float shift = std::max(0.3f, 0.5f * (311.58f / 240.f) * (std::abs(p1->m_playerSpeed) / 0.9f));
+        for (float off : { shift, -shift }) {
+            if (clickMs() > buf.budgetMs) return;
+            buf.ghostShiftX = off;
+            auto nearHold = probe(true, window);
+            if (!nearHold.died || nearHold.portal || nearHold.aborted || nearHold.survived >= window) return;
+            if (clickMs() > buf.budgetMs) return;
+            auto nearRelease = probe(false, horizon);
+            if (!route_safety_policy::canAutoRelease(nearHold, nearRelease, window, horizon)) return;
         }
-        buf.trackMovers = buf.avoidMovers;
-        int release = simulateOrbs(layer, p1, p2, dual, 0, false, horizon, -1, horizon, &end);
-        buf.trackMovers = false;
-        if (release < horizon && release < hold + st(10)) {
-            return;
-        }
-        if (buf.avoidMovers && buf.sawMover) {
-            return;
-        }
+        if (clickMs() > buf.budgetMs || (buf.avoidMovers && buf.sawMover)) return;
         buf.autoReleased = true;
         buf.autoDash = dash;
         sendButton(layer, false);
-        say("AUTO release{}: holding dies in {}t, letting go lives {}t", dash ? " (dash)" : (robot ? " (robot)" : ""), hold, release);
+        say("AUTO release{}: imminent hold death {}t, full release forecast {}t (margin checked)",
+            dash ? " (dash)" : (robot ? " (robot)" : ""), hold.survived, release.survived);
     }
 
     bool touchingTargetOrb(PlayerObject* player, GameObject* target) {
@@ -4230,6 +4406,22 @@ namespace {
         }
         if (buf.sinceInput <= 998) {
             ++buf.sinceInput;
+        }
+        if (hasGuidedQueue()) {
+            if (!replayGuideContext(layer) || !replayGuide.cursor.running || !replayGuide.clock.ready ||
+                !replay_guide_policy::ratesMatch(replayGuide.replay->tps, replayGuide.clock.tps)) {
+                stopReplayGuide(layer, "Guided delivery context changed", !buf.temporaryBypass);
+                return;
+            }
+            if (player->m_isDead) return;
+            double now = replayFrame(layer);
+            while (!buf.queue.empty() && buf.queue.front().guideFrame <= now + 1e-7) {
+                auto event = buf.queue.front();
+                buf.queue.pop_front();
+                if (event.down != buf.appliedInput) sendButton(layer, event.down);
+            }
+            sweepGhostLayer();
+            return;
         }
         bool twoPlayer = layer->m_level && layer->m_level->m_twoPlayerMode;
         bool dual = !twoPlayer && layer->m_gameState.m_isDualMode && layer->m_player2;
@@ -4301,6 +4493,10 @@ namespace {
         benchNeedStart = true;
         endAttempt();
         ++buf.attemptSerial;
+        replayGuide.cursor.suspend("Restoring attempt");
+        replayGuide.clock.reset();
+        replayGuide.checkpointRestore = false;
+        guidePrediction.reset();
         attempt_state::reset(buf);
         forgetPress();
         tapHold = {};
@@ -4324,6 +4520,276 @@ namespace {
     void finishAttemptRestore(PlayLayer* layer) {
         // Do not inject a release/press here: GD has just restored its own input.
         attempt_state::syncInput(buf, layer->m_player1, layer->m_player2);
+        resetReplayGuideAttempt(layer);
+    }
+}
+
+// Imports deliberately belong to this level session, not a global playback mode.
+// Leaving the level clears the binding and invalidates asynchronous picker results.
+namespace {
+    std::string replayText(std::string text, size_t limit = 72) {
+        for (auto& c : text) {
+            auto b = static_cast<unsigned char>(c);
+            if (b < 32 || b == 127 || c == '<' || c == '>') c = ' ';
+        }
+        if (text.size() > limit) { text.resize(limit); text += "..."; }
+        return text;
+    }
+
+    gdr2::ParseResult readGdr2File(std::filesystem::path const& path) {
+        try {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(path, ec) || ec) return { {}, "Choose a regular .gdr2 file." };
+            std::ifstream in(path, std::ios::binary | std::ios::ate);
+            if (!in) return { {}, "Could not open the selected .gdr2 file." };
+            auto size = in.tellg();
+            if (size < 0 || static_cast<uint64_t>(size) > gdr2::MAX_FILE_BYTES)
+                return { {}, "File size is invalid or exceeds the 32 MiB import limit." };
+            std::vector<uint8_t> bytes(static_cast<size_t>(size));
+            in.seekg(0, std::ios::beg);
+            if (!bytes.empty()) in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            if (!in || in.peek() != std::char_traits<char>::eof()) return { {}, "The file could not be read completely or changed while importing." };
+            return gdr2::parse(bytes);
+        }
+        catch (...) { return { {}, "Could not read/allocate this GDR2 file. The previous import was kept." }; }
+    }
+
+    bool guideRequestCurrent(uint64_t level, uint64_t request) {
+        auto* layer = GameManager::get()->m_playLayer;
+        return layer && layer->m_level && level == replayGuide.levelSerial && request == replayGuide.requestSerial;
+    }
+
+    void pickReplayGuide() {
+        if (replayGuide.loading) return;
+        uint64_t level = replayGuide.levelSerial;
+        uint64_t request = ++replayGuide.requestSerial;
+        replayGuide.loading = true;
+        async::spawn(file::pick(file::PickMode::OpenFile, file::FilePickOptions {
+            .filters = { file::FilePickOptions::Filter { .description = "GDR2 replay", .files = { "*.gdr2" } } }
+        }), [level, request](Result<std::optional<asp::fs::Path>> selected) {
+            if (!guideRequestCurrent(level, request)) return;
+            if (selected.isErr() || !selected.unwrap()) {
+                replayGuide.loading = false;
+                openReplayGuideMenu();
+                if (selected.isErr()) FLAlertLayer::create("GDR2 import", "The file picker could not open. Your existing guide was kept.", "OK")->show();
+                return;
+            }
+            auto native = selected.unwrap()->toStdPath();
+            if (native.isErr()) {
+                replayGuide.loading = false;
+                openReplayGuideMenu();
+                FLAlertLayer::create("GDR2 import", "The selected path could not be converted to a native file path.", "OK")->show();
+                return;
+            }
+            // All bounded I/O and parsing run off the game thread. The completion
+            // uses session/request IDs, never a captured popup or PlayLayer pointer.
+            async::runtime().spawnBlocking<void>([level, request, path = std::move(native).unwrap()] {
+                auto parsed = readGdr2File(path);
+                std::string sourceName = "Imported GDR2";
+                try {
+                    auto utf8 = path.filename().u8string();
+                    sourceName.assign(reinterpret_cast<char const*>(utf8.data()), utf8.size());
+                } catch (...) {} // a display-name conversion cannot turn a rejected file into a valid import
+                queueInMainThread([level, request, sourceName = std::move(sourceName), parsed = std::move(parsed)]() mutable {
+                    if (!guideRequestCurrent(level, request)) return;
+                    replayGuide.loading = false;
+                    auto* layer = GameManager::get()->m_playLayer;
+                    std::string problem = parsed.error;
+                    if (parsed) {
+                        auto* l = layer->m_level;
+                        problem = replay_guide_policy::incompatibility(*parsed.replay,
+                            static_cast<uint32_t>(std::max(0, l->m_levelID.value())), l->m_levelName,
+                            layer->m_isPlatformer, l->m_twoPlayerMode);
+                        if (problem.empty()) {
+                            replay_guide_policy::removeRedundantStates(*parsed.replay);
+                            if (parsed.replay->inputs.empty()) problem = "This file contains no press/release changes.";
+                        }
+                    }
+                    if (!problem.empty()) {
+                        openReplayGuideMenu();
+                        FLAlertLayer::create("GDR2 import rejected", replayText(problem, 240), "OK")->show();
+                        return;
+                    }
+                    stopReplayGuide(layer, "New recording imported", false);
+                    replayGuide.enabled = false;
+                    replayGuide.replay = std::move(parsed.replay);
+                    replayGuide.sourceName = std::move(sourceName);
+                    replayGuide.offset = 0;
+                    replayGuide.clockMode = replay_guide_policy::ClockMode::PhysicsTicks;
+                    replayGuide.clock.reset();
+                    replayGuide.cursor = {};
+                    replayGuide.cursor.suspend("Imported, disabled. Arm the guide, then restart.");
+                    say("GDR2 imported: {} state changes, {:g} TPS, GD {}, level {} (guide disabled)",
+                        replayGuide.replay->inputs.size(), replayGuide.replay->tps, replayGuide.replay->gameVersion, replayGuide.replay->levelID);
+                    openReplayGuideMenu();
+                });
+            });
+        });
+    }
+
+    void armReplayGuide(uint64_t level, uint64_t request) {
+        if (!guideRequestCurrent(level, request) || !replayGuide.replay) return;
+        auto* layer = GameManager::get()->m_playLayer;
+        auto* l = layer->m_level;
+        auto problem = replay_guide_policy::incompatibility(*replayGuide.replay,
+            static_cast<uint32_t>(std::max(0, l->m_levelID.value())), l->m_levelName, layer->m_isPlatformer, l->m_twoPlayerMode);
+        if (!problem.empty()) {
+            FLAlertLayer::create("Cannot arm guide", replayText(problem, 240), "OK")->show();
+            return;
+        }
+        resetPending();
+        buf.autoReleased = buf.autoDash = false;
+        if (layer->m_player1 && !layer->m_player1->m_isDead && buf.appliedInput != buf.realInput) sendButton(layer, buf.realInput);
+        replayGuide.enabled = true;
+        replayGuide.clock.reset();
+        replayGuide.cursor.suspend("Armed. Restart from zero (or restore a matching native checkpoint).");
+        say("GDR2 guide armed: restart to begin; physical inputs only");
+    }
+}
+
+class ReplayGuideMenu : public geode::Popup {
+    CCLabelBMFont* m_status = nullptr;
+
+    void refreshStatus(float) {
+        std::string text;
+        if (replayGuide.loading) text = "Reading selected file...";
+        else if (!replayGuide.replay) text = "No recording imported";
+        else if (!replayGuide.enabled) text = "Imported; disabled (no input changes)";
+        else if (!replayGuide.cursor.running) text = replayGuide.cursor.reason;
+        else if (!replayGuide.clock.ready) text = "Guide active; verifying the native replay clock";
+        else if (replayGuide.cursor.next < replayGuide.replay->inputs.size()) {
+            auto const& input = replayGuide.replay->inputs[replayGuide.cursor.next];
+            text = fmt::format("Next {}: frame {}  |  game {:.1f} TPS", input.down ? "press" : "release",
+                static_cast<int64_t>(input.frame) + replayGuide.offset, replayGuide.clock.tps);
+        }
+        else text = "Delivering remaining physical inputs";
+        m_status->setString(replayText(text, 140).c_str());
+        m_status->limitLabelWidth(350.f, 0.6f, 0.3f);
+    }
+
+    CCMenuItemSpriteExtra* button(char const* title, SEL_MenuHandler handler, CCPoint at, float scale = 0.52f) {
+        auto* sprite = ButtonSprite::create(title, "bigFont.fnt", "GJ_button_06.png", 0.8f);
+        sprite->setScale(scale);
+        auto* item = CCMenuItemSpriteExtra::create(sprite, this, handler);
+        m_buttonMenu->addChildAtPosition(item, Anchor::Bottom, at);
+        return item;
+    }
+
+    void reopen() {
+        onClose(nullptr);
+        openReplayGuideMenu();
+    }
+    void onImport(CCObject*) {
+        onClose(nullptr);
+        pickReplayGuide();
+    }
+    void onToggle(CCObject*) {
+        if (replayGuide.enabled) {
+            stopReplayGuide(GameManager::get()->m_playLayer, "Disabled", false);
+            replayGuide.enabled = false;
+            reopen();
+            return;
+        }
+        if (!replayGuide.replay) {
+            FLAlertLayer::create("GDR2 guide", "Import a recording for this level first.", "OK")->show();
+            return;
+        }
+        uint64_t level = replayGuide.levelSerial, request = replayGuide.requestSerial;
+        std::string warning;
+        auto const& r = *replayGuide.replay;
+        if (r.levelID == 0) warning += "<cy>No level ID/hash: verify this is the same level revision.</c>\n";
+        if (r.gameVersion != 22091) warning += fmt::format("<cy>Recorded GD {} differs from 22091 (or is unspecified).</c>\n", r.gameVersion);
+        if (!r.inputTag.empty()) warning += "Extensions are ignored; no position/velocity corrections are applied.\n";
+        onClose(nullptr);
+        createQuickPopup("Arm GDR2 timing guide?", warning +
+            "Only <cg>your physical press/release edges</c> can be delayed to recorded frames, within the F6 window (low latency: 4 ticks). "
+            "Future inputs are used <cy>only in the ghost forecast</c>. No missing click is played automatically.\n"
+            "Restart to begin. TPS must match. Auto-release is disabled while armed. A recording is <cr>not a completion guarantee</c>.",
+            "Cancel", "Arm", [level, request](FLAlertLayer*, bool arm) {
+                if (!guideRequestCurrent(level, request)) return;
+                if (arm) armReplayGuide(level, request);
+                openReplayGuideMenu();
+            });
+    }
+    void onClear(CCObject*) {
+        stopReplayGuide(GameManager::get()->m_playLayer, "Cleared", false);
+        replayGuide.enabled = replayGuide.loading = false;
+        replayGuide.replay.reset();
+        replayGuide.sourceName.clear();
+        ++replayGuide.requestSerial;
+        reopen();
+    }
+    void onOffset(CCObject* sender) {
+        int change = sender->getTag();
+        replayGuide.offset = change == 0 ? 0 : std::clamp(replayGuide.offset + change,
+            -replay_guide_policy::MAX_OFFSET, replay_guide_policy::MAX_OFFSET);
+        stopReplayGuide(GameManager::get()->m_playLayer, "Offset changed; restart to re-arm", false);
+        reopen();
+    }
+    void onClock(CCObject*) {
+        using Mode = replay_guide_policy::ClockMode;
+        replayGuide.clockMode = replayGuide.clockMode == Mode::PhysicsTicks ? Mode::NativeCounter : Mode::PhysicsTicks;
+        replayGuide.offset = 0;
+        stopReplayGuide(GameManager::get()->m_playLayer, "Clock changed; restart to re-arm", false);
+        reopen();
+    }
+    void onHelp(CCObject*) {
+        FLAlertLayer::create("GDR2 guide help",
+            "Import <cg>binary GDR v2</c>, P1-only, one clean classic attempt. Independent P2 and platformer streams are rejected. "
+            "Files are session-only; leaving the level clears the binding and never changes the original file.\n"
+            "<cy>Standard clock</c> = physics frames (GD counter / 2). Use Raw counter only for recorders that saved GD's half-tick counter. "
+            "TPS must still match the recorded physics rate. Offset shifts target frames; +1 delivers one recorded frame later.\n"
+            "Missed/opposite inputs, a different restored hold, a bad forecast or a TPS change pause guidance; no catch-up playback. "
+            "Native checkpoints seek by their restored clock; start positions with no verified clock use ordinary buffering instead. "
+            "Training mode is hints only. Late clicks cannot be rewound. Seeds, future triggers and bot corrections are not replayed.", "OK")->show();
+    }
+
+protected:
+    bool init() {
+        if (!Popup::init(390.f, 320.f, "GJ_square04.png")) return false;
+        setTitle("GDR2 Timing Guide");
+        std::string info = "Recorded click timings for this level\nImporting does not enable the guide\nOnly early physical inputs are retimed - no autoplay";
+        if (replayGuide.replay) {
+            auto const& r = *replayGuide.replay;
+            info = fmt::format("{}\n{}\n{} changes | {:g} TPS | GD {} | ID {}\nBot: {} | extensions: {} (not applied)",
+                replayText(replayGuide.sourceName, 52), replayText(r.levelName.empty() ? "Unnamed level" : r.levelName, 52),
+                r.inputs.size(), r.tps, r.gameVersion, r.levelID,
+                replayText(r.botName.empty() ? "unspecified" : r.botName, 35), replayText(r.inputTag.empty() ? "none" : r.inputTag, 16));
+        }
+        auto* label = CCLabelBMFont::create(info.c_str(), "chatFont.fnt");
+        label->setAnchorPoint({ 0.5f, 1.f });
+        label->limitLabelWidth(354.f, 0.65f, 0.3f);
+        m_mainLayer->addChildAtPosition(label, Anchor::Top, { 0.f, -50.f });
+        m_status = CCLabelBMFont::create("", "chatFont.fnt");
+        m_status->setColor({ 150, 220, 255 });
+        m_mainLayer->addChildAtPosition(m_status, Anchor::Bottom, { 0.f, 195.f });
+        auto* offset = CCLabelBMFont::create(fmt::format("Frame offset: {:+d} (target = recorded + offset)", replayGuide.offset).c_str(), "chatFont.fnt");
+        offset->setScale(0.6f);
+        m_mainLayer->addChildAtPosition(offset, Anchor::Bottom, { 0.f, 169.f });
+        int changes[] = { -10, -1, 0, 1, 10 };
+        char const* titles[] = { "-10", "-1", "Reset", "+1", "+10" };
+        for (int i = 0; i < 5; ++i) button(titles[i], menu_selector(ReplayGuideMenu::onOffset), { -132.f + i * 66.f, 143.f }, 0.45f)->setTag(changes[i]);
+        button(replayGuide.clockMode == replay_guide_policy::ClockMode::PhysicsTicks ? "Clock: standard" : "Clock: raw counter",
+            menu_selector(ReplayGuideMenu::onClock), { 0.f, 111.f }, 0.48f);
+        button("Import .gdr2", menu_selector(ReplayGuideMenu::onImport), { -122.f, 74.f }, 0.48f);
+        button(replayGuide.enabled ? "Disable" : "Arm guide", menu_selector(ReplayGuideMenu::onToggle), { 0.f, 74.f });
+        button("Clear", menu_selector(ReplayGuideMenu::onClear), { 122.f, 74.f });
+        button("Help / limits", menu_selector(ReplayGuideMenu::onHelp), { 0.f, 36.f }, 0.45f);
+        refreshStatus(0.f);
+        schedule(schedule_selector(ReplayGuideMenu::refreshStatus), 0.25f);
+        return true;
+    }
+public:
+    static void open() {
+        auto* menu = new ReplayGuideMenu();
+        if (menu->init()) { menu->autorelease(); menu->show(); }
+        else delete menu;
+    }
+};
+
+namespace {
+    void openReplayGuideMenu() {
+        if (auto* layer = GameManager::get()->m_playLayer; layer && layer->m_level) ReplayGuideMenu::open();
     }
 }
 
@@ -4506,6 +4972,10 @@ private:
         refresh();
     }
 
+    void onGdr2(CCObject*) {
+        openReplayGuideMenu();
+    }
+
     void onRunCheck(CCObject*) {
         benchPending = true;
         say("run check: runs at the start of your next attempt from the beginning (restart the level)");
@@ -4607,6 +5077,10 @@ protected:
             m_mainLayer->addChildAtPosition(label, Anchor::Top, at + CCPoint { 16.f, 0.f });
             m_labels.push_back(label);
         }
+
+        // Dedicated in-mod picker/manager, in the unused right-column rows.
+        m_buttonMenu->addChildAtPosition(textButton("GDR2 guide", menu_selector(BufferMenu::onGdr2), 0.5f), Anchor::Bottom,
+            { 92.f, 118.f });
 
         // status + shortcuts
         m_status = CCLabelBMFont::create("", "chatFont.fnt");
@@ -4722,7 +5196,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v2.100 loaded (GD 2.2091 / Geode 6). F3 x5 opens the menu, F6 cycles the stage, F10 shows the path");
+    say("v2.101 loaded (GD 2.2091 / Geode 6). F3 x5 opens the menu, F6 cycles the stage, F10 shows the path");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -4947,6 +5421,7 @@ class $modify(BufPlayLayer, PlayLayer) {
 
     void loadFromCheckpoint(CheckpointObject* checkpoint) {
         attempt_state::RestoreScope restore(buf, beginAttemptRestore, [this] { finishAttemptRestore(this); });
+        replayGuide.checkpointRestore = checkpoint != nullptr;
         PlayLayer::loadFromCheckpoint(checkpoint);
     }
 
@@ -5088,6 +5563,7 @@ class $modify(BufPlayerObject, PlayerObject) {
             }
             driftStep(this);
             memoryTick();
+            observeReplayGuide(layer);
             if (buf.enabled && !buf.temporaryBypass) {
                 deliverPending(layer, this);
                 livePath(layer, this);

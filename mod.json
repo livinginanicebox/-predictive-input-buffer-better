@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"version": "v2.100.0",
+	"version": "v2.101.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -40,7 +40,7 @@
 		"ground-horizon": {
 			"type": "int",
 			"name": "Cube / ball lookahead (ticks)",
-			"description": "How far ahead the prediction looks for cube, ball and spider. A cube jump lasts about 100 ticks, so the old 48 never saw the landing. Higher = catches later hits but costs more time per click. v2.89: the mod adds 12 ticks (3 frames at 60 fps) on top of this when it decides, because a crash sitting just past the look-ahead used to read as 'safe now' and the input was passed straight through - it looked like the mod refused to click.",
+			"description": "How far ahead cube, ball and spider routes are simulated. Landing on a harmless platform never completes the forecast early: later spikes and drops inside the horizon still count. A 12-tick tail is added to input decisions. Higher catches later hazards but costs more time. GDR2-guided forecasts also include nearby recorded follow-up inputs and look at least 240 ticks ahead; no finite forecast proves the rest of the level is safe.",
 			"default": 130,
 			"min": 48,
 			"max": 240
@@ -70,13 +70,13 @@
 		"orb-assume-hit": {
 			"type": "bool",
 			"name": "Orbs: assume you click them (calculation mode)",
-			"description": "The prediction clicks every orb it touches, as if you hit it on time. Turn off if it predicts deaths for orbs you normally skip.",
+			"description": "The prediction clicks every orb it touches, as if you hit it on time. Turn off if it predicts deaths for orbs you normally skip. GDR2-guided forecasts ignore this heuristic and use the recording's future input states instead (ghost only, not live playback).",
 			"default": true
 		},
 		"orb-try-both": {
 			"type": "bool",
 			"name": "Orbs: also try the other choice",
-			"description": "If a prediction touches an orb and dies, run it again with the opposite orb choice (click / skip) and keep the better one, like a player who only clicks the orb when needed.",
+			"description": "If a prediction touches an orb and dies, run it again with the opposite orb choice (click / skip) and keep the better one, like a player who only clicks the orb when needed. GDR2-guided forecasts ignore this heuristic and use the recording's future input states instead (ghost only, not live playback).",
 			"default": true
 		},
 		"avoid-moving-objects": {
@@ -88,7 +88,7 @@
 		"wave-auto-release": {
 			"type": "bool",
 			"name": "Wave auto-release",
-			"description": "While you hold in wave, if holding would crash within the window below and letting go clearly survives, the mod lets go for you. Your own release is then ignored. Practice mode only, unless 'Auto-release in normal runs' is on.",
+			"description": "Opt-in: release a physical wave hold only for a witnessed imminent collision when releasing survives the entire lookahead, including small ahead/behind position checks. A route that merely dies later, needs imagined orb clicks, or reaches an unsupported portal is rejected. Disabled in training and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
 			"default": false
 		},
 		"auto-release-window": {
@@ -160,7 +160,7 @@
 		"robot-auto-release": {
 			"type": "bool",
 			"name": "Robot auto-release",
-			"description": "While you hold a robot jump, if holding longer would crash within the auto-release window and letting go survives, the mod lets go for you. Your own release is then ignored. Practice mode only, unless 'Auto-release in normal runs' is on.",
+			"description": "Opt-in: end a robot hold only if an imminent hold death and a fully surviving release route are confirmed at the current position and slightly ahead/behind. Landing alone is not proof of safety. No longer accepts a release that just postpones death. Disabled in training and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
 			"default": false
 		},
 		"level-memory": {
@@ -178,13 +178,13 @@
 		"spider-smart": {
 			"type": "bool",
 			"name": "Spider: smart flips",
-			"description": "A spider flip counts as done once you stand on the new surface for 20 ticks (5 frames), and a crash you could have avoided by flipping back counts as safe only if flipping back clears by 6 frames. Saves must fully clear, not just live a little longer. Stops the spider from delaying flips because of obstacles that need your next click.",
+			"description": "Try a reachable flip-back when evaluating a spider input. A hypothetical recovery must clear by 6 frames. Standing on a surface no longer ends the underlying forecast as safe; it keeps running to detect later hazards and drops. GDR2-guided forecasts use recorded follow-up inputs instead of hypothetical flip-backs.",
 			"default": true
 		},
 		"dash-auto-release": {
 			"type": "bool",
 			"name": "Dash orb auto-release",
-			"description": "While you hold a dash, if holding longer would crash within the auto-release window and letting go survives, the mod lets go for you (your own release is then ignored). Practice mode only, unless 'Auto-release in normal runs' is on.",
+			"description": "Opt-in: release a dash only if holding imminently dies and releasing survives the full lookahead with ahead/behind position checks. No landing, unsupported portal, imagined orb click or longer-but-still-lethal route can justify a release. Disabled in training and while a GDR2 guide is armed. Practice only unless normal-run auto-release is enabled; Practice mode only is always respected.",
 			"default": false
 		},
 		"perf-log": {
@@ -207,8 +207,8 @@
 		},
 		"cube-late-crash": {
 			"type": "int",
-			"name": "Cube: ignore crashes after (ticks)",
-			"description": "If pressing now only crashes long after the jump landed, the crash may be the next obstacle's, not this click's. The search is skipped only when the time between landing and crashing is at least your whole buffer (F6 stage) - then no delay you allow could still be in the air at the crash. With a big / unlimited buffer, very early clicks (jump lands, then runs into the spike you meant to jump) are searched and saved. v2.88: this distance is also the line for best-effort saves - when no delay survives the whole look-ahead, the delay that lives longest is still used if its crash is at least this far away and it buys you at least 3 frames over pressing now (the console shows 'best effort, crash tN'). 90 ticks = about 0.37 s. 0 = always search, and no late-crash best-effort saves; verified orb activation intent is still preserved.",
+			"name": "Best effort: minimum survival (ticks)",
+			"description": "Minimum survival for legacy best-effort saves when no timing clears the full lookahead. A candidate must also buy a clear margin over pressing now; the console calls it best effort, not safe. Zero disables these later-death fallbacks (verified orb activation intent remains). The old post-landing shortcut that skipped a ground search is removed: a harmless platform does not prove the route after it is safe. GDR2-guided timing and automatic releases never use the later-death fallback.",
 			"default": 90,
 			"min": 0,
 			"max": 240
@@ -258,7 +258,7 @@
 		"ufo-smart": {
 			"type": "bool",
 			"name": "UFO: smart flaps",
-			"description": "A UFO crash only counts if one more flap 6 / 12 / 18 ticks before it couldn't have saved you, landing on something counts as safe, the smallest delay that works wins, and fast flapping goes straight through (spam guard). Off = UFO uses the plain rules like before.",
+			"description": "Judge a UFO flap with possible follow-up flaps 6 / 12 / 18 ticks before a crash, and require their clearance. Landing no longer completes the underlying route forecast early. The smallest saving delay wins; fast unguided flaps retain the spam guard. GDR2-guided forecasts use recorded future flaps rather than guessed ones.",
 			"default": true
 		},
 		"more-time-death-spots": {
@@ -278,7 +278,7 @@
 		"ball-smart": {
 			"type": "bool",
 			"name": "Ball: smart flips",
-			"description": "Ball flips that land after only a few ticks (tight corridors) count as landings, a flip is only called safe after rolling 16 ticks (4 frames) on the new surface, a crash you could have avoided by flipping back (clearing by 6 frames) counts as safe, saves must fully clear like cube jumps, and fast flipping goes straight through (spam guard).",
+			"description": "Try flipping back when judging a ball input, with a 6-frame clearance check and fully clearing saves. Landing or rolling on a surface no longer ends the underlying route forecast as safe. Fast unguided flips keep the spam-guard rules. GDR2-guided forecasts use recorded follow-ups instead of imaginary recovery flips.",
 			"default": true
 		},
 		"swing-smart": {

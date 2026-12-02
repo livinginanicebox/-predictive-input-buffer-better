@@ -6,9 +6,28 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 enable_testing()
 file(GLOB POLICY_TESTS CONFIGURE_DEPENDS "*_test.cpp")
+
+option(INPUT_BUFFER_MAIN_REGRESSIONS "Test extracted production input/simulation control flow" ON)
+if(INPUT_BUFFER_MAIN_REGRESSIONS)
+    find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    set(main_fixture "${CMAKE_CURRENT_BINARY_DIR}/main_runtime_test.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src/main.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/main_runtime_test.cpp.in"
+        "${CMAKE_CURRENT_SOURCE_DIR}/extract_main_regressions.py")
+    execute_process(COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/extract_main_regressions.py" "${main_fixture}"
+        RESULT_VARIABLE extract_result)
+    if(NOT extract_result EQUAL 0)
+        message(FATAL_ERROR "Could not extract production runtime regressions")
+    endif()
+    list(APPEND POLICY_TESTS "${main_fixture}")
+endif()
+
 foreach(source IN LISTS POLICY_TESTS)
     get_filename_component(test_name "${source}" NAME_WE)
     add_executable("${test_name}" "${source}")
+    target_include_directories("${test_name}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
     # These tests use assert(), including when the caller chooses a Release build.
     if(MSVC)
         target_compile_options("${test_name}" PRIVATE /W4 /UNDEBUG)
