@@ -1,11 +1,43 @@
 # Click Before Frames (Geode)
 
 ## Keys
-F6 cycle stage | F3 menu | F8 copy the console log | F9 open/close the in-game console | F10 path view | F11 forget this level's memory
+F6 cycle stage | F3 x4 menu | F8 copy the console log | F9 open/close the in-game console | F10 path view | F11 forget this level's memory
 
-The buffer menu opens with F3 while in a level (it used to need Alt+F10); there is no pause-menu button. The other keys can be rebound in mod settings. The path view always starts turned off when you launch the game - F10 (or the menu switch) turns it on for the session.
+The buffer menu opens with four quick F3 taps while in a level (it used to be one F3, and before that Alt+F10); there is no pause-menu button. Hold Tab to switch the buffer off until you let go - no text or overlay announces it. The other keys can be rebound in mod settings. The path view always starts turned off when you launch the game - F10 (or the menu switch) turns it on for the session.
+
+## Survival scan (v2.97)
+While you play, the buffer now also looks at what is about to happen *without* an input. Every
+'Survival scan: how often' ticks it runs the ghost three ways from exactly where you are: keep
+holding, stay released, and tapping on a fixed rhythm ('Survival tap'). Each run is a real
+survival run - no early "landed, so it's safe" exit - so the numbers are how long you would
+actually live, and the one that lives longest is what the game is then told to do.
+
+- `Survival scan: how far ahead` is 2400 ticks by default, i.e. 10 seconds of ghost ticks, and a
+  scan never costs more than that in total: the action you are already doing runs first and the
+  other two stop as soon as they beat it.
+- It only steps in when what you are doing **dies soon** - inside `Survival scan: only step in when
+  you die within`, 1 second by default - and when another input lives at least 12 ticks (3 frames)
+  longer. If nothing is imminent it does nothing at all and the game follows what you are really
+  holding, so the button is never pressed for no reason.
+- Your own click always wins: it cancels the pick and goes through the normal buffer, and the
+  next scan re-decides from there.
+- It follows the practice-mode gate, is off in platformer and two-player levels, and stays quiet -
+  no on-screen text. A scan that costs more than the click budget quietly runs less often.
+- `Survival scan: may press for you` is **off by default**: the scan is a pure auto-release, it can only
+  let go, never press or hold on its own. Turn it on if you want it to also hold or tap when that clearly
+  lives longer (a hold it starts is then kept until letting go is itself safe).
+- Turn it off with the 'Auto survival' setting; horizon and stride are the perf knobs.
 
 Practice use only; do not use for verified or leaderboard runs. Auto-input features can act without an on-screen watermark.
+
+## Geometry Dash 2.2091 (Geode 6.1.0, v3.9)
+This build targets **Geometry Dash 2.2091** with **Geode 6.1.0**; it no longer loads on 2.2081. All v2.95–v3.8 features (including **F3 x4** to open the menu, **hold Tab** to temporarily bypass the buffer silently, respawn button-up cleanup, auto survival scan, and orb-first alignment) are preserved, together with full **19-easing-style moving-object prediction at any move time**.
+
+- 2.209 removed the replay path: `PlayLayer::init` is `(GJGameLevel*, bool dontCreateObjects)` now, so the level hook follows that signature.
+- Geode v6 dropped the `gd::` namespace (`gd::vector` is `std::vector`), and `Mod::getSaveDir()` returns an `asp::fs::Path`. Saved level memory, run-check recordings and `console-export.txt` still live in the same folder; the path is converted through its native form so Windows user names outside the ANSI codepage keep working.
+- 2.2091 renamed a lot of `PlayerObject` state (`m_isOnGround2` is `m_touchingGround`, `m_maybeIsFalling` is `m_hasStartedFalling`, `m_yVelocityRelated3` is `m_diagonalYStep`, and so on). The full ghost state copy uses the new names, drops the per-step "no stick" bytes 2.2091 merged into one unused float, and copies the new between-steps collision flag instead.
+- Platformer saving (2.209) restores checkpoints for you, and the mod still never buffers platformer levels.
+- The shortcut keys are read from the game's keyboard events, which 2.209's new custom keybinds also feed. If you bind a game action to F3 / F6 / F8 / F9 / F10 / F11, the mod still takes that key first - pick another key for either side.
 
 ## Stronger buffering and orb control
 New installs start at the 4-frame stage. Choose **Aggressive** in the buffer menu for a 16-frame window, ship buffering, a shorter wave spam threshold and a larger prediction budget; this can cause noticeable frame hitches. Existing stage and settings are preserved until you change them.
@@ -95,5 +127,119 @@ The ghost copies the player's gravity and direction for both upright and upside-
 - v2.92: three more reasons a click could read safe while killing you. (1) Orb timing never moved a click that was itself a death: every candidate had to live two frames longer, so when your click (and everything else inside the orb) died within the same window the mod said 'your click beats the timing' and left a wrong click alone - a tick that lives longer than your click is now used (logged as 'lives longer but still dies later'). The 'is your click safe' half-tick check also no longer demands that the shifted ghost touch the exact same orb (0.6px away it may enter the orb a tick earlier), which was sending every orb click down the re-time path. (2) Landing is no longer instantly safe: a jump used to count as safe the moment the ghost had 3 grounded ticks, so a click that landed on or right into a hazard read safe; it now keeps stepping 3 frames past the landing. (3) A missing prediction ghost used to return 'survives the whole look-ahead' - i.e. every click safe - and now counts as a failed prediction and says so in the console.
 - v2.93: orbs you click while standing on the ground. A press on the ground is a jump, so clicking a gravity / dash orb from a platform jumped you into whatever was in front of it and the orb never fired. Ground presses now go through orb alignment too: if the jump you made is predicted to kill you, the press is held back until the ghost is inside the orb (running off the ledge or rolling into it), so the click flips / boosts you and you fall where you meant to go. The console shows 'ORB press +Nt: your ground jump died at Xt, the click now lands in the orb -> Yt'. A jump that works is never turned into an orb hit, and only timings where the click really fires the orb are used. 'Orb alignment: also from the ground' now means 'always, even when the jump is fine'.
 - v2.94: orbs in open air, ship control and wave spam. (1) Orbs outside the alignment window were never seen: with nothing above or below an orb, pressing now is "safe", so the press was applied immediately and you just fell through the orb - airborne cube presses now probe up to 120 ticks (or the F6 stage) ahead and are held until a tick inside the orb clears the whole look-ahead. An orb with nothing above or below it whose path is not fully safe is still snapped onto the orb when that path lives past the late-crash line (the same line best-effort saves use), instead of missing it. An airborne press that already works is only moved onto an orb for a fully-safe timing (no more "orb clicks" that die later), and on the ground an orb the press is already on (within a frame) is clicked even when the jump is fine. (2) Ship was easier to break than to buffer: fast ship taps are never spam (3 quick taps used to go straight to the game untouched), a tap that already survives the look-ahead is left exactly where it is (the half-tick "safe only at the exact spot" re-search retimed straight-fly feathers and pushed the ship off its line), and the straight-fly band went from 48 units (1.6 blocks) to 90 (180 mini) so ordinary feather recovery is no longer called wobbly. Ship orb clicks are buffered like cube ones: early ship presses are held onto an orb, a ship press inside an orb is re-timed within it, a press that already works is never moved, and both only move for a path that clears the whole look-ahead. (3) Wave: with the default (cube-style) rules the spam guard no longer bypasses fast wave clicks at all (v4.6 rules keep it, with a 5-input streak instead of 3), the best-effort save (v2.88) now applies to wave instead of being cube-only, and the wave look-ahead gets the same 8-tick tail the other modes have, so frame-perfect clicks on Tidal Wave style spam get buffered instead of passed through.
-- v2.95: orbs are buffered when the click you made is itself the death, and the orb look-ahead is longer. (1) The "nothing beats my click" pass-through: an orb timing that pushes the crash clearly further out than the click you made (past the orb and the late-crash line) used to be thrown away unless it cleared the whole look-ahead, so the raw click - the one the prediction already knows kills you - went straight to the game and the orb never fired. That timing is now used, for a press already on the orb (including a ground jump that fires it) as well as for an early press held into it, and for cube / robot / ship too. The re-time rule from v2.92 is unchanged. (2) The look-ahead is longer where orbs are involved: the orb pass is judged over the setting plus one well-spaced orb per orb in the pass (capped at 65 ticks = 16 frames, ship keeps its v2.94 horizon), and orb alignment now searches the whole pass out to the F6 stage instead of stopping at the alignment window - a frame-perfect orb a few ticks past the window, or a chain whose second orb crashes just past the old end, is found and buffered instead of reading "safe now". (3) Clicks on the ground: an orb you are standing in is always clicked (a jump that survives no longer jumps past it), a jump that is a death falls back onto the orb like an airborne press does, the far-orb probe runs for ground presses too, and a far orb whose path only dies to what is behind it is still held onto (best effort) instead of the press going through unsaved. (4) "Robust saves": a click that only survives at the exact predicted spot is no longer passed through when the save found for it is only fragile too - the save is used and the log says "(fragile)".
-- v2.96: moving objects are predicted for every easing style. "Predict moving objects" used to guess a mover from its last two steps: a straight line, a steady turn, or one step of speeding up (v2.75). Any real easing curve - Ease In / Out, Sine, Exponential, Back, Bounce, Elastic, in all three in / out / in-out variants - bends away from that guess within a couple of ticks, so on levels built around them (Tidal Wave's eased waves, swinger and saw sections) the ghost tested a hazard where it was going to be a frame later rather than where it is at the tick that kills you, and the save missed. Every move / rotate trigger now reports itself to the buffer (GJEffectManager::createMoveCommand / createRotateCommand), and a moving object is placed from the trigger itself - offset, duration, easing style, easing rate, lock-to-player, move mod and the command's center object - evaluated at exactly the tick that is being predicted, for every one of the 18 easings, at any move time. Everything the triggers do not cover (dynamic, follow and rotate-trigger motion) is classified from the last three steps into curve families (geometric, constant acceleration, constant jerk for Back / Bounce wind-ups and reversals, steady turn) instead of a straight line. Fast movers are no longer missed either: an object whose trajectory crosses your corridor is watched even when it is far away, an object that crosses more than 18 units in one tick is collision-checked at the closest point of the swept line (a saw or a BounceOut block can no longer step over the ghost between ticks), and fast movers from another 100x100 section are injected into that step's collision check. Elastic period now matches the game: the easing rate is the period (GameToolbox::getEasedAction passes it straight into CCEaseElastic*), so the default rate 2 is the wide, soft swing you see in game rather than cocos' own 0.3 default.
+- v2.95: Geometry Dash 2.2091 / Geode v6. PlayLayer lost its replay parameter (the level hook follows the new `(level, dontCreateObjects)` signature), `gd::vector` is `std::vector`, and the save folder comes back as an `asp::fs::Path` that is converted for the existing memory / run-check / export files. The ghost's full-state copy uses the 2.2091 `PlayerObject` field names (including the renamed landing, slope, reverse and platform-momentum state), drops the removed per-step no-stick bytes and copies the new between-steps collision flag. No change to the prediction rules themselves.
+- v2.96: hold Tab to bypass the buffer. While Tab is down the buffer predicts nothing, holds nothing
+  back and drops what it was still waiting to deliver, so the game gets exactly the inputs you make;
+  letting go brings the same stage and settings straight back. Nothing is drawn, logged or announced
+  about it - it is silent on purpose. The menu goes back to four quick F3 taps (a tap later than 400 ms
+  starts the count over), so one stray F3 can no longer pause the level and open a popup.
+- v2.96.1: the Tab bypass never outlives an attempt. Dying (or restarting) while Tab is held used to start
+  the next attempt with the buffer still switched off; every attempt now starts on the stage it says it
+  is on, and Tab has to be pressed again. A held ghost button is cleared with the attempt too.
+- v2.96.2: dying while holding a click no longer leaves a button stuck down. The release that the buffer
+  was still holding back is dropped with the death, and a press it had already delivered could keep the
+  game holding (practice-mode checkpoint respawns keep the same PlayLayer, so PlayLayer::init never ran
+  and the stale "still holding" state survived into the new body). The first live step after a death now
+  clears the queue, the held/pressed flags and the ghost button state, and releases the button in the game
+  if the buffer had applied a press whose release was lost.
+- v2.96.3: the first live step after a death always starts the new body with the button up. Wave keeps its
+  own hold alive across a checkpoint respawn and a press made during the death animation does too, so the
+  release is sent even when the buffer does not think it delivered a press. (A hold you carry through a
+  death is let go at the respawn; press again to keep holding.)
+- v2.97: survival scan. Every 'Survival scan: how often' ticks the ghost is run under three scripted
+  inputs - hold, release, and tap (hold N, let go N, repeat) - each as a pure survival run, and the one
+  that lives longest is what the game is told to do until the next scan. Your own click cancels it. A
+  scan costs at most the horizon in ghost ticks (the current action first, the others stop when they beat
+  it), backs off when it costs more than the click budget, and is gated to practice / P1 / non-platformer.
+- v2.97.1: the survival pick no longer presses or lets go while you are fine. It only takes over when
+  what you are doing dies inside the 'only step in' window (1 s by default) and another scripted input
+  lives at least 12 ticks longer; otherwise it hands control back to what you are really holding. The
+  action-you-are-doing run now stops just past that window, so a scan is far cheaper too.
+- v2.97.2: the scan no longer clicks for you by default ('may press for you' is off), so a normal run never
+  gets a press it didn't make. With pressing switched on, a hold the scan starts is kept until letting go is
+  itself safe past the window, instead of being handed back after one stride (that early hand-back was a
+  short click the player never made, and it wasn't what the simulation tested).
+- v2.97.3: no more clicks you didn't make. Letting go is now handed to the game exactly like wave auto-release
+  (released once, your own release swallowed, nothing driven), instead of being re-driven and then handed back -
+  that hand-back was pressing the button again while you were still physically holding. The scan also stays out
+  of ship (a press there is a held climb and the ship path re-syncs the button constantly) unless ship buffering
+  is on, and a press the scan drives clears the auto-release flag so your own release is never swallowed.
+- v2.98: early orb presses are buffered again. "Is this click an orb click?" was answered by `orbUsedTick >= 0 &&
+  now >= horizon`, i.e. by any orb the ghost happened to activate later in the run while the button was still
+  held. Pressing early looked like a working orb click, the click was passed through untouched, and a real tap
+  (which ends long before the ring) never fired it - "nothing else beats my click" on an orb with ticks to
+  spare. An orb now only counts as this press's click when it fires at the press itself (4 ticks of slack,
+  `prediction_policy::orbFiresAtPress`), for the press-now run, the learned timing and every candidate tick, so
+  the search compares real orb clicks and moves an early press onto the orb.
+- v2.99: an early orb press is now judged against doing nothing, not against a press-now run that clicked a ring
+  on the way down. When the press does not fire the orb itself, the bar to beat is the idle run, and a tick that
+  lands on the orb is taken when it clears the look-ahead OR clearly buys time with the crash left being the
+  next obstacle (the late-crash line) - the "two frames of buffer would get me past" case. The whole-look-ahead
+  rule now only applies to presses that already work, and the miss-the-orb fallback needs a frame of gain.
+- v3.0: early releases get buffered for real. A release no longer has to clear the whole look-ahead (or a
+  90-tick late line) to be moved: if letting go now dies, holding a frame and a half longer and pushing the
+  crash further out is enough, and the log says `release late save`. Auto-release now simulates holding both
+  ways (pressing and staying pressed, and continuing the hold) so holding can actually read as dangerous, and
+  it says once why it is silent in a normal run (practice-only) or why letting go was not worth doing.
+- v3.1: the orb you click is never skipped. A press that fires an orb is only delivered on a tick that still fires
+  that same orb; if the delay the search picked would leave the orb behind, the press goes through as you made it.
+  The log says `orb kept: ...` either way, so a held click that would have missed the orb is now visible.
+- v3.2: a click that already fires an orb is only nudged, never re-planned. The re-time was capped at
+  the whole "still touching the orb" window and could pick the middle of a safe run, so a click on an orb
+  could be delayed 10+ frames (`ORB timing +43t (10.75f)`) and the orb never fired. It is now limited to
+  2 frames after the click and takes the earliest tick that clears.
+- v3.3: orb clicks are scored as the tap they are. Every orb run used to model your usual hold (~12t), so a
+  click that was fine read as a death, got re-timed, and landed late (`the orb clicks too late and i die`).
+  Hold and tap are now both tried for your click and for every candidate tick, so a click that survives as a
+  tap is left exactly where you made it.
+- v3.6 (this version): **the macro feature is gone.** Reading a replay to re-time your clicks answered before
+  the orb rules did, so with a replay in the save folder a press that should have been held onto an orb was moved
+  to some other tick instead - "the orbs are barely being buffered anymore". No macro file is read, no click is
+  ever re-timed to a file, and the `macro-timing` / `macro-window` / `macro-fps` / `key-macro` settings and the F7
+  binding are removed (a leftover `macro.gdr2` or `macro.txt` in the save folder is ignored; you can delete it).
+  Every press now goes to the orb rules first, exactly like v3.3.
+- v3.6 ship orb reach: in ship, a press that already flies fine used to be left alone even when it flew straight
+  past an orb you meant to hit. It is now offered to the orb search, and it is only ever moved for an orb timing
+  that clears the whole look-ahead - a press that was safe is never turned into a later death, and if no tick
+  inside the orb clears it, your press is delivered exactly as you made it. The log says
+  `ORB ship reach +Nt (Mf): your ship press flew past the orb, holding it clicks the orb -> Kt`.
+  This is the Sweater Weather case: narrow ship corridors where the orb is the click and the safe-looking press is
+  the wrong one.
+- v3.8 **orb timings and alignment back on, unconditionally.** Two things could switch orb alignment off behind your
+  back and neither said anything:
+  - **level memory.** A spot where a made-up delay kept dying was remembered as "skip", and that skip also returned
+    `0` from the orb stage - so orb presses at spots you had died at stopped being aligned at all. Memory now only
+    skips the generic delay search; a press that is an orb press is always aligned. The log says
+    `orb: memory says skip this spot, the orb press is aligned anyway (memory only skips made-up delays)`.
+  - **the v3.6 "ship orb reach" rule** (a safe ship press that missed an orb was handed to the orb search). It took
+    presses away from the normal ship rules and did not restore anything, so it is gone; ship is back to the v3.5.1
+    rule: a ship press that already survives the look-ahead is left exactly where it is.
+  Every level now starts with one line saying what the orb rules will do, so an off switch is never silent:
+  `orbs: align on, timing on, assume hit on, window 16t | an orb press is decided before any other rule`
+  (if it reads `OFF`, it also tells you which setting to turn back on).
+- v3.7 **moving objects, for real** (Sweater Weather and every level with hundreds of movers). "Predict moving objects"
+  already moved objects during a prediction, but the guard ignored that: touching *any* object that had moved in the last
+  120 ticks threw the whole prediction away, so a level full of movers vetoed almost every press - "almost never buffered
+  properly". Now a mover can only veto a save the prediction did **not** place, i.e. the collision was tested against the
+  object's real future position, so the save stands:
+  - objects are placed on **every** step of the prediction, including movers that only update every other step
+  - curved / circular paths are followed up to **1.2 rad a step** (69 degrees; was 0.5 rad, which sent fast orbit and saw
+    movers down a straight line that immediately left the curve)
+  - easing is followed until the object stops or reaches 3x its speed (was capped at 1000 steps of linear guesswork)
+  - movers that **bounce or turn around** between two steps are recognised (`mover_policy::oscillating`) and are never
+    extrapolated - they keep vetoing, because their next step is genuinely unpredictable
+  - the skip line now counts both sides: `skip +4t save: 1 moving object(s) not predicted, 6 were predicted`, and when
+    every mover in a save was placed: `mover: 6 moving object(s) in this save, all at their predicted spot - save kept`
+  - the F8 export shows `movers: watched 214 | predicted this step 12 | touched unpredicted 0 predicted 6`
+  `mover_policy.hpp` holds these rules as pure functions with their own test (`tests/mover_policy_test.cpp`).
+- v3.6 orb count: the log/`F8` export now says how many clicks this level were held onto an orb
+  (`held onto an orb this level 17`), so orb buffering is a number you can watch instead of a feeling.
+  Settings left: `orb-align`, `orb-align-ground`, `orb-align-ticks` (how far ahead an orb is looked for),
+  `orb-timing` and `orb-assume-hit` - all of them on by default, and nothing answers before them.
+- v3.9 **all 19 Geometry Dash easing styles at any move time (GD 2.2091 / Geode 6.1.0)**:
+  - Evaluates all 19 GD `EasingType` curves (`None = 0`, `EaseInOut / In / Out = 1..3`, `ElasticInOut / In / Out = 4..6`, `BounceInOut / In / Out = 7..9`, `ExponentialInOut / In / Out = 10..12`, `SineInOut / In / Out = 13..15`, `BackInOut / In / Out = 16..18`) with GD's exact `easingRate` and elastic period semantics (`rate <= 0 -> 2.0`).
+  - Reads active move and rotate `GroupCommandObject2` entries directly from `GJEffectManager` (`m_unkVector560`, including `m_deltaTimeInFloat`, `m_currentXOffset`, `m_currentYOffset`, `m_currentRotateOrTransformValue`, and `m_alreadyUpdated`) in addition to `GJEffectManager::createMoveCommand` / `createRotateCommand` hooks, so move and rotate triggers of any duration (from 0.05s snaps to multi-second drifts, even started when far away or restored across practice checkpoints) are predicted with zero endpoint drift.
+  - Fixes the 60x easing step-time scaling (`stepDt = tickLength / 60.0` seconds per physics step instead of 60-Hz frame units) and prevents `updateWatched()` from running twice per physics step and clearing `movingNow`.
+  - Watches and places moving orbs, pads, gravity portals, and size portals (`MOVER_TYPES`) as well as moving spikes, saws, slopes, and blocks, and injects fast cross-section movers into the ghost's collision check when they cross 100x100 spatial sections.
+  - Enables `"predict-moving-objects"` by default (`default: true` and one-time migration `predict-movers-v390`).
+

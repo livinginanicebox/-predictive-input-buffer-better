@@ -3,12 +3,56 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"version": "v2.96.0",
+	"version": "v3.9.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
-	"description": "Trajectory-based input buffer: delays early clicks/releases by any number of frames (no cap, same max delay in every gamemode), with orb, pad and portal-aware prediction. github.com/raresdalas1009/-predictive-input-buffer",
+	"description": "Trajectory-based input buffer: delays early clicks/releases by any number of frames (no cap, same max delay in every gamemode), with orb, pad and portal-aware prediction. Orbs come first: every press near an orb is held onto the orb itself, and no other feature can answer before that. github.com/raresdalas1009/-predictive-input-buffer",
 	"settings": {
+		"survival-pick": {
+			"type": "bool",
+			"name": "Auto survival: keep holding / let go / tap",
+			"description": "While you play, the mod looks ahead under three scripted inputs - holding the button, letting go, and tapping on the 'Survival tap' rhythm - and does whichever one lives longest. Your own clicks always win and go through the normal buffer. Practice mode only, unless 'Practice mode only' is off. Costs a prediction per scan; lower the horizon or raise the stride if it hitches.",
+			"default": true
+		},
+		"survival-horizon": {
+			"type": "int",
+			"name": "Survival scan: how far ahead (ticks)",
+			"description": "How long each of the three scripted inputs is run. 2400 ticks = 10 seconds. A scan never costs more than this many ghost ticks.",
+			"default": 2400,
+			"min": 24,
+			"max": 24000
+		},
+		"survival-stride": {
+			"type": "int",
+			"name": "Survival scan: how often (ticks)",
+			"description": "Ticks between scans. 240 ticks = 1 second at 240 steps per second. Smaller reacts faster and costs more.",
+			"default": 240,
+			"min": 12,
+			"max": 2400
+		},
+		"survival-press": {
+			"type": "bool",
+			"name": "Survival scan: may press for you",
+			"description": "Off (default) = the scan may only let go of the button, never press it, so it never clicks or holds on its own. On = it may also hold or tap when that lives clearly longer than what you are doing.",
+			"default": false
+		},
+		"survival-window": {
+			"type": "int",
+			"name": "Survival scan: only step in when you die within (ticks)",
+			"description": "The pick only takes over when what you are doing dies inside this many ticks and another scripted input lives at least 12 ticks longer. 240 ticks = 1 second. Lower = reacts later and presses less.",
+			"default": 240,
+			"min": 2,
+			"max": 2400
+		},
+		"survival-tap": {
+			"type": "int",
+			"name": "Survival tap: ticks per press and release",
+			"description": "The tap policy holds the button this many ticks, lets go for the same, and repeats. 12 ticks = 0.05 s at 60 fps.",
+			"default": 12,
+			"min": 2,
+			"max": 240
+		},
 		"custom-ticks": {
 			"type": "int",
 			"name": "Custom stage: max delay (ticks)",
@@ -82,7 +126,7 @@
 		"avoid-moving-objects": {
 			"type": "bool",
 			"name": "Don't buffer near moving objects",
-			"description": "Experimental. The prediction sees the level frozen at your click. If the ghost's path touches spikes or blocks that moved recently (move/rotate triggers), the input goes through untouched instead of being delayed. Can cancel good saves on levels with lots of movement.",
+			"description": "The prediction sees the level frozen at your click, so touching a mover makes the save untrustworthy. With this on, such a press goes through untouched - unless 'Predict moving objects' already placed that object where it will be (then the collision was tested at the right spot and the save stands). Turn this off to buffer everywhere anyway.",
 			"default": false
 		},
 		"wave-auto-release": {
@@ -116,13 +160,13 @@
 		"orb-align": {
 			"type": "bool",
 			"name": "Orb alignment",
-			"description": "If an airborne press misses the first orb ahead, hold it until that same orb can be activated. Fully safe timings are preferred, but an orb-activating timing can be used even if no safe path is predicted. A press already touching an orb passes through unchanged, unless 'Orb timing' is on and another tick inside that orb survives longer. Works for every mode except ship and wave. Needs 'Orb / pad / portal prediction'.",
+			"description": "Hold an early press back until the ghost is inside the orb instead of burning it before the orb. Runs before every other rule on a press, and level memory can never switch it off (a remembered 'skip' at a spot only skips made-up delays). The level-start log line says whether it is on: `orbs: align on, timing on, assume hit on, window 16t`.",
 			"default": true
 		},
 		"orb-align-ticks": {
 			"type": "int",
 			"name": "Orb alignment: max delay (ticks)",
-			"description": "How early a press may be and still be moved onto the orb - and how far into the orb an already-inside press may be re-timed. Every tick while you pass through the orb is tried and the middle of the safe click window is used, which is what makes frame-perfect orbs much easier. No frame cap. 32 ticks = 8 frames at 60fps, 60 ticks = 15 frames. Bigger values also need a bigger 'Prediction time budget'. v2.94: if there is no orb inside this window, airborne cube / ship presses probe further ahead (up to 120 ticks / the F6 stage) and are held until a tick inside that orb clears the whole look-ahead, so an orb in open air is no longer skipped because nothing above or below it made the press look like a death. v2.95: the search reaches out to the F6 stage's max delay even when that is more than this window, ground presses probe too, and an orb path that only dies to the obstacle behind the orb is still used (best effort) instead of the press going through unsaved.",
+			"description": "How early a press may be and still be moved onto the orb - and how far into the orb an already-inside press may be re-timed. Every tick while you pass through the orb is tried and the middle of the safe click window is used, which is what makes frame-perfect orbs much easier. No frame cap. 32 ticks = 8 frames at 60fps, 60 ticks = 15 frames. Bigger values also need a bigger 'Prediction time budget'. v2.94: if there is no orb inside this window, airborne cube / ship presses probe further ahead (up to 120 ticks / the F6 stage) and are held until a tick inside that orb clears the whole look-ahead, so an orb in open air is no longer skipped because nothing above or below it made the press look like a death.",
 			"default": 32,
 			"min": 1,
 			"max": 24000
@@ -202,7 +246,7 @@
 		"orb-timing": {
 			"type": "bool",
 			"name": "Orb timing",
-			"description": "For frame-perfect orbs, retry timings while passing through the same orb. v2.94: covers ship orb clicks too. A press made while already inside an orb counts as safe only if it also survives with you half a tick ahead of and behind (see 'Robust saves'). Otherwise every tick of the pass through the same orb is tried: a tick that clears the look-ahead wins, and when your click does not clear it any tick that lives clearly longer is used as well. An early press in front of an orb that has nothing above or below it is still held onto the orb (the orb path has to live past the late-crash line), instead of being applied where it misses the orb - that was the \"some orbs are just skipped\" case. It never picks the last tick you are still touching the orb on. Needs 'Orb alignment' and 'Orb / pad / portal prediction'. v2.95: the orb pass is judged over a longer look-ahead (the setting plus one extra well-spaced orb per orb in the pass, capped), so an orb chain whose crash sits just past the old end is buffered instead of reading 'safe now'.",
+			"description": "For frame-perfect orbs, retry timings while passing through the same orb. v2.94: covers ship orb clicks too. A press made while already inside an orb counts as safe only if it also survives with you half a tick ahead of and behind (see 'Robust saves'). Otherwise every tick of the pass through the same orb is tried: a tick that clears the look-ahead wins, and when your click does not clear it any tick that lives longer is used as well. An early press in front of an orb that has nothing above or below it is still held onto the orb (the orb path has to live past the late-crash line), instead of being applied where it misses the orb - that was the \"some orbs are just skipped\" case. It never picks the last tick you are still touching the orb on. Needs 'Orb alignment' and 'Orb / pad / portal prediction'.",
 			"default": true
 		},
 		"cube-late-crash": {
@@ -215,14 +259,14 @@
 		},
 		"predict-moving-objects": {
 			"type": "bool",
-			"name": "Predict moving objects (experimental)",
-			"description": "Spikes, saws and blocks near your path that are moving right now (move / rotate triggers) are moved along their motion during predictions: straight lines, curved / circular paths, spinning, fast cross-section movers, and all 18 easing styles (Ease In / Out / InOut, Sine, Exponential, Back, Bounce, Elastic), so saves account for where they will be. Turn 'Don't buffer near moving objects' off when using this.",
-			"default": false
+			"name": "Predict moving objects (all 19 easing styles)",
+			"description": "Spikes, blocks, saws, orbs, pads and portals near your path that are moving right now (move / rotate triggers) are placed at their exact predicted position on every step of the prediction across all 19 Geometry Dash easing styles (None, EaseInOut/In/Out, ElasticInOut/In/Out, BounceInOut/In/Out, ExponentialInOut/In/Out, SineInOut/In/Out, BackInOut/In/Out) at any move time, reading GJEffectManager's live command table and command hooks, plus fast cross-section movers. With this on, a press that touches a moving object the prediction has already placed is buffered normally - only objects it could NOT place can still veto a save.",
+			"default": true
 		},
 		"robust-saves": {
 			"type": "bool",
 			"name": "Robust saves",
-			"description": "Before a save is used, it is also tested with you slightly ahead of and behind your real position (about half a tick). Saves that only work at the exact spot are swapped for a nearby delay that survives all three, if there is one. v2.90: the same test now also decides whether an input is 'safe as it is' - before, a click that only survived at the exact predicted spot was passed through as safe and then killed you for real. If your click only works at the exact spot the search runs. v2.95: when that save is not perfectly robust either it is used (logged as '(fragile)') instead of handing the click the prediction already knows dies for real back to the game - that was the 'nothing beats my click' pass-through. Costs a few extra predictions per click, not per normal click when nothing is borderline.",
+			"description": "Before a save is used, it is also tested with you slightly ahead of and behind your real position (about half a tick). Saves that only work at the exact spot are swapped for a nearby delay that survives all three, if there is one. v2.90: the same test now also decides whether an input is 'safe as it is' - before, a click that only survived at the exact predicted spot was passed through as safe and then killed you for real. If your click only works at the exact spot the search runs; if no delay holds up better than your click, the click still goes through untouched. Costs a few extra predictions per click, not per normal click when nothing is borderline.",
 			"default": true
 		},
 		"ignore-touching-hazards": {

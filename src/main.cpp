@@ -1,4 +1,5 @@
-// Click Before Frames v2.96 (all 18 easing styles + fast cross-section movers for moving-object prediction)
+// Click Before Frames v3.9 (Geometry Dash 2.2091 / Geode v6.1: all 19 easing styles at any move time,
+// orb alignment, full ghost state, drift check, F3 x4 menu, hold Tab bypass, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -20,6 +21,9 @@
 #include "prediction_policy.hpp"
 #include "wave_rescue_policy.hpp"
 #include "menu_shortcut.hpp"
+#include "bypass_policy.hpp"
+#include "survival_policy.hpp"
+#include "mover_policy.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCCircleWave.hpp>
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
@@ -57,6 +61,9 @@ using namespace geode::prelude;
 
 namespace {
     constexpr int HOOK_PRIORITY = -1000000;
+    // v2.96: Tab, as a Windows virtual-key code (GD's enumKeyCodes use the same numbers, so
+    // this works both for the keyboard event and for GetAsyncKeyState).
+    constexpr int BYPASS_VK = 0x09;
     constexpr float TICK = 0.25f;
     constexpr size_t PANEL_LINES = 8;
     constexpr int SPIDER_LAND = 20;  // v2.15: ticks on a surface after a spider input = safe (v2.81: 12 -> 20, spikes just past the landing were unseen)
@@ -74,6 +81,17 @@ namespace {
     // Never the binding limit in practice: searches end on their own via the time budget,
     // the same-crash rule, or the ghost dying while coasting before a delayed input fires.
     constexpr int MAX_TICKS = 24000;
+    // v2.97.1: a survival pick has to live at least this much longer than what you are doing
+    // (12 ticks = 3 frames at 60 fps), so a scan never presses or lets go over noise.
+    constexpr int SURVIVAL_MARGIN = 12;
+
+    // v2.95 (Geode v6 / GD 2.2091): Mod::getSaveDir() returns an asp::fs::Path now. The level
+    // memory, run check and console export below stay on std::filesystem, so the save dir is
+    // converted once via native() (UTF-16 on Windows), keeping user names outside the ANSI
+    // codepage working.
+    std::filesystem::path saveDirPath() {
+        return std::filesystem::path(Mod::get()->getSaveDir().native());
+    }
 
     constexpr uint64_t typeBit(GameObjectType type) {
         return 1ull << static_cast<int>(type);
@@ -111,6 +129,10 @@ namespace {
     // v2.8: size portals are applied to the ghost instead of ending the prediction.
     // (Mirror portals only flip the screen, so the ghost simply ignores them.)
     constexpr uint64_t SIZE_TYPES = typeBit(GameObjectType::RegularSizePortal) | typeBit(GameObjectType::MiniSizePortal);
+
+    // Objects that can move or rotate and affect a prediction (colliding solids/hazards/slopes
+    // plus interactive orbs, pads, gravity portals and size portals).
+    constexpr uint64_t MOVER_TYPES = COLLIDING_TYPES | INTERACT_TYPES | GRAVITY_PORTAL_TYPES | SIZE_TYPES;
 
     bool hasType(uint64_t mask, GameObject* object) {
         auto type = static_cast<unsigned>(object->m_objectType);
@@ -208,6 +230,11 @@ namespace {
         bool isPlayer1 = true;
 
         bool enabled = true;
+        // v2.96: holding Tab turns the buffer off for as long as it is held; `stageEnabled`
+        // keeps what the F6 stage itself says, so letting go gives that stage straight back.
+        bool stageEnabled = true;
+        bypass_policy::State bypass;
+        menu_shortcut::Counter menuTaps;  // v2.96: 4 quick F3 taps open the menu
         int stage = 0;
         int ticksAll = 2;
         int ticksWave = 2;
@@ -229,6 +256,26 @@ namespace {
         int flyerHorizon = 80;       // v2.81: ship / UFO / swing look-ahead (was fixed at 48t = 12f)
         bool assumeOrbs = true;      // v2.2: the ghost clicks every orb it touches ("calculation mode")
         bool held1 = false, held2 = false;   // button state the ghosts are meant to be in
+        // v2.96.2: a death leaves nothing held. These carry the "start the new body clean" work
+        // over to the first physics step of the next body (in practice mode a checkpoint respawn
+        // never calls PlayLayer::init, so the old state used to survive it).
+        bool attemptReset = false;        // the next live step has to start the body with nothing held
+        // v2.97 survival scan: hold / release / tap, whichever lives longest
+        bool survivalPick = true;
+        int survivalHorizon = 2400;   // ticks each policy may run (2400 = 10 s)
+        int survivalStride = 240;     // ticks between scans
+        int survivalWindow = 240;     // only step in when what you're doing dies within this
+        bool survivalPress = false;   // v2.97.2: off (default) = the scan may only let go, never press
+        int survivalTap = 12;         // ticks per half of the tap rhythm
+        survival_policy::Action autoAction = survival_policy::Action::None;
+        // v2.97.3: the scan let go of a button you were holding. The game stays released until you
+        // touch the button again - nothing may re-press it in the meantime (that was a click you
+        // never made). Unlike `autoReleased` this is not tied to wave / robot auto-release.
+        bool pickReleased = false;
+        int autoActionTicks = 0;
+        int sinceScan = 0;
+        int simTapEvery = 0;          // tap rhythm handed to simulate() for the current run
+        bool simPureSurvival = false; // simulate() runs to the death / the cap, never "landed = safe"
         bool auto1 = false, auto2 = false;   // an orb auto-click is currently held on this ghost
         bool orbTiming = true;       // v2.26: orb clicks at specific timings inside the orb
         int orbClickDelay = 0;       // v2.26: ghost orb auto-clicks wait this many ticks into the orb
@@ -242,11 +289,17 @@ namespace {
         bool touchedOrb = false;     // v2.4: the current run touched an orb
         bool skipPress = false;      // v2.4: run without pressing anything (auto-release hold check)
         bool avoidMovers = true;     // v2.4: don't buffer when the ghost's path has moving objects
-        bool sawMover = false;       // v2.4: a run this decision touched a moving object
+        bool sawMover = false;       // v2.4: a run touched a moving object the prediction did NOT place
+        int predictedNow = 0;        // v3.7: moving objects the last prediction placed (menu/export)
+        int moverHits = 0;           // v3.7: moving objects this run touched that were not predicted
+        int moverHitsPredicted = 0;  // v3.7: moving objects this run touched that WERE predicted
         bool trackMovers = false;    // v2.5.1: watch objects only in this run (not in every search run)
         bool autoRelease = false;    // v2.4: wave auto-release (practice mode only)
         int autoWindow = 6;          // v2.4: hold must die within this many ticks to auto-release
         bool autoReleased = false;   // v2.4: we released for you; your real release is swallowed
+        int orbsHeld = 0;            // v3.6: clicks this level that were held onto an orb (menu/log)
+        bool autoReleaseToldNormal = false;  // v3.0: said why auto-release is silent in a normal run
+        bool autoReleaseToldWeak = false;    // v3.0: said why letting go was not worth doing for you
         int spamGap = 16;            // v2.5.2: inputs closer than this (ticks) count toward wave spam
         bool waveMargin = true;      // v2.10: center wave saves in the safe window (1 tick of room)
         bool waveV46 = false;        // v2.7: use the old v4.6 wave rules instead of the cube-style ones
@@ -274,7 +327,7 @@ namespace {
         bool robustSaves = true;     // v2.28: a save must also survive with you slightly off
         float ghostShiftX = 0.f;     // v2.28: horizontal offset applied to the ghost's start
         int lateCrash = 90;          // v2.27: cube / ball crashes after this many ticks aren't this click's (0 = off)
-        bool predictMovers = false;  // v2.27: move objects along their current motion during predictions
+        bool predictMovers = true;   // v2.27 / v3.9: move objects along their active easing curves and motion during predictions
         bool shipBuffer = false;     // v2.25: buffer ship inputs too
         int shipSpamGap = 6;         // v2.44: ship feathering is normal control, only taps closer than this are spam
         int shipTapStreak = 0;       // v2.84: alternating ship taps in a row (straight-fly rhythm)
@@ -318,6 +371,8 @@ namespace {
         int orbUsedTick = -1;        // v2.6: first tick the current run actually used an orb
         int runOrbs = 0;             // v2.90: orbs the ghost clicked for you in the last run (diagnostic)
         int lastOrbTick = -1;        // v2.82: last tick the current run was still inside an orb
+        GameObject* orbKeepOrb = nullptr;  // v3.1: the orb YOUR press fired - it is never skipped
+        int orbKeepLast = -1;        // v3.1: last tick that press run was still inside an orb
         bool driftCheck = false;     // v2.4: log how far the real player strays from the prediction
         std::vector<CCPoint>* recordPath = nullptr;  // v2.4: ghost1 positions of the current run
         bool showPath = false;       // v2.11: draw the predicted path (F10)
@@ -332,6 +387,10 @@ namespace {
     } buf;
 
     std::string stageText();
+    void setBypass(bool held);
+    bool bypassKeyDown();
+    void pollBypass();
+    void releaseBypassForMenu();
 
     // v2.23 unlocked FPS: GD runs round(max(1, frameTime * 240)) physics steps per frame,
     // so only 60 / 120 / 240 FPS give 240 steps a second (144 FPS -> 288, 360 FPS -> 360).
@@ -399,7 +458,10 @@ namespace {
 
     std::vector<ActiveMoveCommand> activeMoveCmds;
     std::vector<ActiveRotateCommand> activeRotateCmds;
+    std::vector<prediction_policy::EasedMoveCmd> liveMoveCmds;
+    std::vector<prediction_policy::EasedRotateCmd> liveRotateCmds;
     int lastWatchedTick = -1;
+    int lastNativeSyncTick = -1;
 
     // v2.4 drift check: the recorded ghost run for your last input and how far you strayed.
     struct Drift {
@@ -522,6 +584,13 @@ namespace {
     void readSettings() {
         auto* mod = Mod::get();
         buf.smart = mod->getSettingValue<bool>("smart-prediction");
+        // v2.97 survival scan
+        buf.survivalPick = mod->getSettingValue<bool>("survival-pick");
+        buf.survivalHorizon = static_cast<int>(mod->getSettingValue<int64_t>("survival-horizon"));
+        buf.survivalStride = static_cast<int>(mod->getSettingValue<int64_t>("survival-stride"));
+        buf.survivalWindow = static_cast<int>(mod->getSettingValue<int64_t>("survival-window"));
+        buf.survivalPress = mod->getSettingValue<bool>("survival-press");
+        buf.survivalTap = static_cast<int>(mod->getSettingValue<int64_t>("survival-tap"));
         buf.budgetMs = mod->getSettingValue<double>("sim-budget-ms");
         buf.autoBudget = mod->getSettingValue<bool>("auto-budget");
         // v2.75 rebindable keys
@@ -622,7 +691,10 @@ namespace {
 
     void applyStage() {
         auto const& s = STAGES[buf.stage];
-        buf.enabled = s.enabled;
+        // v2.96: the stage decides whether the buffer is on at all; a held bypass key only
+        // takes it away for as long as it is held, so the stage is back the moment it's up.
+        buf.stageEnabled = s.enabled;
+        buf.enabled = bypass_policy::bufferActive(buf.stageEnabled, buf.bypass.held);
         if (s.custom) {
             // v2.78: one custom value for every gamemode (wave and ship included), no cap
             // besides the MAX_TICKS safety ceiling so a typed-in huge number can't overflow.
@@ -653,13 +725,16 @@ namespace {
         text += fmt::format("{} | physics ~{:.0f} steps/s\n", stageText(), 60.f / dt);
         text += fmt::format("budget {:g} ms | smart {} | full state {} | robust {} | late crash {} | practice only {}\n", buf.budgetMs,
             buf.smart, buf.fullState, buf.robustSaves, buf.lateCrash, buf.practiceOnly);
-        text += fmt::format("orbs: align {} (ground {}, {}t) timing {} assume {} both {} | memory {} ({} spots)\n", buf.orbAlign,
-            buf.orbAlignGround, buf.orbWindow, buf.orbTiming, buf.assumeOrbs, buf.tryBothOrbs, buf.learn, memorySpots());
+        text += fmt::format("orbs: align {} (ground {}, {}t) timing {} assume {} both {} | held onto an orb this level {} | memory {} ({} spots)\n",
+            buf.orbAlign, buf.orbAlignGround, buf.orbWindow, buf.orbTiming, buf.assumeOrbs, buf.tryBothOrbs, buf.orbsHeld, buf.learn,
+            memorySpots());
         text += fmt::format("wave: v4.6 {} margin {} horizon {} spam gap {} | robot smart {} | spider smart {} | ship {} (same max delay as every mode)\n",
             buf.waveV46, buf.waveMargin, buf.waveHorizon, buf.spamGap, buf.robotSmart, buf.spiderSmart, buf.shipBuffer);
         text += fmt::format("auto-release: wave {} robot {} dash {} normal runs {} window {} | movers: avoid {} predict {}\n",
             buf.autoRelease, buf.robotAutoRelease, buf.dashAutoRelease, buf.autoNormalRuns, buf.autoWindow, buf.avoidMovers,
             buf.predictMovers);
+        text += fmt::format("movers: watched {} | predicted this step {} | touched unpredicted {} predicted {}\n", watched.size(),
+            buf.predictedNow, buf.moverHits, buf.moverHitsPredicted);
         text += fmt::format("debug: drift check {} | path view {} | perf log {} | death log {} | ignore touching {}\n", buf.driftCheck,
             buf.showPath, buf.perfLog, buf.deathLog, buf.ignoreTouching);
         text += fmt::format("explain inputs {} | low latency {} | cbf sync {}{}\n", buf.explain, buf.lowLatency, buf.cbfSync,
@@ -676,10 +751,9 @@ namespace {
         }
 
         bool copied = geode::utils::clipboard::write(text);
-        std::filesystem::path saveDir(mod->getSaveDir().native());
         std::error_code ec;
-        std::filesystem::create_directories(saveDir, ec);
-        std::ofstream(saveDir / "console-export.txt", std::ios::trunc) << text;
+        std::filesystem::create_directories(saveDirPath(), ec);
+        std::ofstream(saveDirPath() / "console-export.txt", std::ios::trunc) << text;
         say("console {} ({} lines) + saved to console-export.txt", copied ? "copied to clipboard" : "NOT copied", exportLines.size());
     }
 
@@ -720,7 +794,10 @@ namespace {
         watched.clear();
         activeMoveCmds.clear();
         activeRotateCmds.clear();
+        liveMoveCmds.clear();
+        liveRotateCmds.clear();
         lastWatchedTick = -1;
+        lastNativeSyncTick = -1;
         drift.active = false;
         resetPending();
     }
@@ -765,6 +842,58 @@ namespace {
         buf.appliedInput = down;
         layer->handleButton(down, 1, buf.isPlayer1);
         buf.injecting = false;
+    }
+
+    // v2.96: the menu always opens paused, and a bypass held while you sit in the pause
+    // menu would be a state you can't see, so it is released as the menu opens.
+    void releaseBypassForMenu() {
+        if (buf.bypass.held) {
+            setBypass(false);
+        }
+    }
+
+    // v2.96 hold-Tab bypass: hand the game exactly what you are holding right now and drop
+    // anything the buffer was still waiting to deliver. Predictions stay off until the key
+    // is released, then the same stage and settings are simply back. Nothing is drawn or
+    // logged about it - the buffer just steps out of the way while the key is down.
+    void setBypass(bool held) {
+        if (buf.bypass.held == held) {
+            return;
+        }
+        buf.bypass.held = held;
+        resetPending();
+        buf.autoReleased = false;
+        buf.autoDash = false;
+        buf.rapid = 0;
+        buf.sinceInput = 999;
+        applyStage();
+        // a path the buffer drew must not stay on screen while it is bypassed
+        if (buf.pathNode) {
+            buf.pathNode->clear();
+        }
+        auto* layer = GameManager::get()->m_playLayer;
+        if (layer && buf.appliedInput != buf.realInput) {
+            sendButton(layer, buf.realInput);
+        }
+        refreshPanel();
+    }
+
+    // Windows key state for the bypass key. GD's key codes are Windows virtual-key codes,
+    // so the same number works here. Only polled while a bypass is active.
+    bool bypassKeyDown() {
+        return (GetAsyncKeyState(BYPASS_VK) & 0x8000) != 0;
+    }
+
+    // Called once per physics step. The keyboard event path already reacts to the press and
+    // the release; this catches a key-up that never arrived (alt-tab while holding Tab),
+    // which would otherwise leave the buffer bypassed for good. It never starts a bypass.
+    void pollBypass() {
+        if (!buf.bypass.held) {
+            return;
+        }
+        if (!bypassKeyDown()) {
+            setBypass(false);
+        }
     }
 
     void pressGhost(PlayerObject* ghost, bool down) {
@@ -1017,19 +1146,32 @@ namespace {
     // v2.4 moving-object guard: objects the ghost collided with are watched every tick,
     // and any that moved recently make the decision "don't buffer" (the ghost sees the
     // level frozen at the click, so it tests them in the wrong place).
+    // v3.7: the objects the current prediction has actually moved to where they will be on this
+    // step. A collision with one of those was tested against the right position, so it is not a
+    // reason to throw the prediction away - which is what made "predict moving objects" useless
+    // on levels with hundreds of them: every touched mover vetoed the save anyway.
+    std::unordered_set<GameObject*> placedMovers;
+
     void watchObject(GameObject* object) {
         auto [it, added] = watched.try_emplace(object, Watched { object->m_positionX, object->m_positionY, -MOVER_TICKS });
         if (added) {
             it->second.rot = object->getRotation();
         }
         if (!added && tickCount - it->second.movedTick < st(MOVER_TICKS)) {
-            buf.sawMover = true;
+            if (mover_policy::veto(true, placedMovers.contains(object))) {
+                buf.sawMover = true;
+                ++buf.moverHits;
+            }
+            else {
+                ++buf.moverHitsPredicted;
+            }
         }
     }
 
     // v2.41: objects that moved on the last step, so predictions don't have to search the
     // whole watch list for them.
     std::vector<GameObject*> movingNow;
+    std::vector<GameObject*> movingRecent;  // v3.7: moved within the last two steps
 
     void touchObjectGroups(GameObject* object) {
         if (!object || !object->m_groups || object->m_groupCount <= 0) {
@@ -1072,7 +1214,7 @@ namespace {
         unsigned count = group->count();
         for (unsigned i = 0; i < count; ++i) {
             auto* obj = static_cast<GameObject*>(group->objectAtIndex(i));
-            if (!obj || !hasType(COLLIDING_TYPES, obj)) {
+            if (!obj || !hasType(MOVER_TYPES, obj)) {
                 continue;
             }
             double ox = obj->m_positionX;
@@ -1159,6 +1301,9 @@ namespace {
         if (!centerObj && centerID > 0) {
             centerObj = layer->getSingleGroupObject(centerID);
         }
+        if (!centerObj && targetID > 0) {
+            centerObj = layer->getSingleGroupObject(targetID);
+        }
         ActiveRotateCommand rc {};
         rc.cmd.targetGroupID = targetID;
         rc.cmd.centerGroupID = centerID;
@@ -1198,7 +1343,7 @@ namespace {
         unsigned count = objects->count();
         for (unsigned i = 0; i < count; ++i) {
             auto* obj = static_cast<GameObject*>(objects->objectAtIndex(i));
-            if (!obj || !hasType(COLLIDING_TYPES, obj)) {
+            if (!obj || !hasType(MOVER_TYPES, obj)) {
                 continue;
             }
             double ox = obj->m_positionX;
@@ -1232,7 +1377,7 @@ namespace {
         unsigned count = objects->count();
         for (unsigned i = 0; i < count; ++i) {
             auto* obj = static_cast<GameObject*>(objects->objectAtIndex(i));
-            if (!obj || !hasType(COLLIDING_TYPES, obj)) {
+            if (!obj || !hasType(MOVER_TYPES, obj)) {
                 continue;
             }
             double ox = obj->m_positionX;
@@ -1265,7 +1410,7 @@ namespace {
                 }
                 auto& w = it->second;
                 if (w.pivotTick != tickCount) {
-                    w.prevPivotStepDeg = (tickCount - w.pivotTick == 1) ? w.pivotStepDeg : 0.0;
+                    w.prevPivotStepDeg = (tickCount - w.pivotTick <= 1) ? w.pivotStepDeg : 0.0;
                     w.pivotStepDeg = rotation;
                     w.pivotTick = tickCount;
                 }
@@ -1280,7 +1425,7 @@ namespace {
     }
 
     void notePreRotateSingle(GJBaseGameLayer* layer, GameObject* obj) {
-        if (!layer || !obj || (!buf.avoidMovers && !buf.predictMovers) || !hasType(COLLIDING_TYPES, obj)) {
+        if (!layer || !obj || (!buf.avoidMovers && !buf.predictMovers) || !hasType(MOVER_TYPES, obj)) {
             return;
         }
         auto* playLayer = GameManager::get()->m_playLayer;
@@ -1306,6 +1451,7 @@ namespace {
             watched.clear();
         }
         movingNow.clear();
+        movingRecent.clear();
         // v2.41: objects far from you (passed long ago, or far ahead) are dropped instead of
         // being checked every step; fast movers outside the static 800u window are kept if
         // their velocity trajectory reaches the player's corridor.
@@ -1332,7 +1478,7 @@ namespace {
             }
             double rot = object->getRotation();
             if (ox != w.x || oy != w.y || rot != w.rot) {
-                // called every step, so the change is the movement per step
+                // called once per physics step, so the change is the movement per step
                 bool consecutive = tickCount - w.movedTick == 1;
                 w.ppvx = consecutive ? w.pvx : 0.0;
                 w.ppvy = consecutive ? w.pvy : 0.0;
@@ -1348,19 +1494,24 @@ namespace {
                 w.rot = rot;
                 w.movedSteps = consecutive ? (w.movedSteps + 1) : 1;
                 w.movedTick = tickCount;
-                if (w.pivotTick != tickCount) {
+                if (tickCount - w.pivotTick > 1) {
                     w.hasPivot = false;
                     w.pivotStepDeg = 0.0;
                     w.prevPivotStepDeg = 0.0;
                 }
                 movingNow.push_back(object);
             }
-            else if (tickCount - w.movedTick > 1) {
+            else if (tickCount - w.movedTick > 2) {
+                // v3.7: two steps, not one - a mover that updates every other step keeps its last
+                // velocity for one step so it can still be placed (age 2 is the prediction window).
                 w.vx = w.vy = w.pvx = w.pvy = w.ppvx = w.ppvy = w.vrot = w.pvrot = 0.0;
                 w.movedSteps = 0;
                 w.hasPivot = false;
                 w.pivotStepDeg = 0.0;
                 w.prevPivotStepDeg = 0.0;
+            }
+            if (tickCount - w.movedTick <= 2 && (w.vx != 0.0 || w.vy != 0.0 || w.vrot != 0.0 || w.hasPivot)) {
+                movingRecent.push_back(object);
             }
             ++it;
         }
@@ -1376,7 +1527,7 @@ namespace {
                 it->cmd.elapsed - dt, it->cmd.duration, dt, 1, it->cmd.easingType, it->cmd.easingRate
             );
             double expectedMove = std::hypot(it->cmd.dx, it->cmd.dy) * std::abs(dp);
-            bool stopped = expectedMove > 0.1 && (tickCount - it->touchedTick > 1) && (tickCount - it->createdTick > 1);
+            bool stopped = expectedMove > 0.1 && (tickCount - it->touchedTick > 2) && (tickCount - it->createdTick > 2);
             if (it->cmd.elapsed >= it->cmd.duration || stopped) {
                 it = activeMoveCmds.erase(it);
             }
@@ -1395,7 +1546,7 @@ namespace {
                 it->cmd.elapsed - dt, it->cmd.duration, dt, 1, it->cmd.easingType, it->cmd.easingRate
             );
             double expectedDeg = std::abs(it->cmd.offsetDeg * dp);
-            bool stopped = expectedDeg > 0.1 && (tickCount - it->touchedTick > 1) && (tickCount - it->createdTick > 1);
+            bool stopped = expectedDeg > 0.1 && (tickCount - it->touchedTick > 2) && (tickCount - it->createdTick > 2);
             if (it->cmd.elapsed >= it->cmd.duration || stopped) {
                 it = activeRotateCmds.erase(it);
             }
@@ -1403,8 +1554,88 @@ namespace {
                 ++it;
             }
         }
-        if ((buf.avoidMovers || buf.predictMovers) && !watched.empty()) {
-            updateWatched();
+    }
+
+    void syncNativeCommands(PlayLayer* layer) {
+        liveMoveCmds.clear();
+        liveRotateCmds.clear();
+        if (!layer || !layer->m_effectManager) {
+            return;
+        }
+        for (auto const& action : layer->m_effectManager->m_unkVector560) {
+            if (action.m_finished || action.m_finishRelated || action.m_disabled || action.m_duration <= 0.0) {
+                continue;
+            }
+            double elapsed = action.m_deltaTimeInFloat > 0.f
+                ? static_cast<double>(action.m_deltaTimeInFloat)
+                : action.m_deltaTime;
+            if (elapsed >= action.m_duration) {
+                continue;
+            }
+            int gid = action.m_targetGroupID;
+            if (gid <= 0 || gid >= 10000) {
+                continue;
+            }
+            if (action.m_commandType == 0) {
+                if (action.m_lockToCameraX || action.m_lockToCameraY) {
+                    continue;
+                }
+                double dx = action.m_moveOffset.x;
+                double dy = action.m_moveOffset.y;
+                if (dx == 0.0 && dy == 0.0 && !action.m_lockToPlayerX && !action.m_lockToPlayerY) {
+                    continue;
+                }
+                prediction_policy::EasedMoveCmd cmd {};
+                cmd.groupID = gid;
+                cmd.dx = dx;
+                cmd.dy = dy;
+                cmd.duration = action.m_duration;
+                cmd.elapsed = std::max(0.0, elapsed);
+                cmd.easingType = static_cast<int>(action.m_easingType);
+                cmd.easingRate = action.m_easingRate > 0.0 ? action.m_easingRate : 2.0;
+                cmd.lockPlayerX = action.m_lockToPlayerX;
+                cmd.lockPlayerY = action.m_lockToPlayerY;
+                cmd.moveModX = action.m_moveModX != 0.0 ? action.m_moveModX : 1.0;
+                cmd.moveModY = action.m_moveModY != 0.0 ? action.m_moveModY : 1.0;
+                cmd.hasAppliedOffset = true;
+                cmd.appliedDx = action.m_currentXOffset;
+                cmd.appliedDy = action.m_currentYOffset;
+                cmd.skipFirstStep = action.m_alreadyUpdated;
+                liveMoveCmds.push_back(cmd);
+                watchGroupObjects(layer, gid, dx - action.m_currentXOffset, dy - action.m_currentYOffset);
+            }
+            else if (action.m_commandType == 1) {
+                if (action.m_targetPlayer != 0 || std::abs(action.m_rotationOffset) <= 1e-4) {
+                    continue;
+                }
+                int centerID = action.m_centerGroupID;
+                GameObject* centerObj = centerID > 0 ? layer->tryGetMainObject(centerID) : nullptr;
+                if (!centerObj && centerID > 0) {
+                    centerObj = layer->getSingleGroupObject(centerID);
+                }
+                if (!centerObj && gid > 0) {
+                    centerObj = layer->getSingleGroupObject(gid);
+                }
+                prediction_policy::EasedRotateCmd cmd {};
+                cmd.targetGroupID = gid;
+                cmd.centerGroupID = centerID;
+                cmd.offsetDeg = action.m_rotationOffset;
+                cmd.duration = action.m_duration;
+                cmd.elapsed = std::max(0.0, elapsed);
+                cmd.easingType = static_cast<int>(action.m_easingType);
+                cmd.easingRate = action.m_easingRate > 0.0 ? action.m_easingRate : 2.0;
+                cmd.lockObjectRotation = action.m_lockObjectRotation;
+                if (centerObj) {
+                    cmd.centerX = centerObj->m_positionX;
+                    cmd.centerY = centerObj->m_positionY;
+                    cmd.hasCenterPoint = true;
+                }
+                cmd.hasAppliedDeg = true;
+                cmd.appliedDeg = action.m_currentRotateOrTransformValue;
+                cmd.skipFirstStep = action.m_alreadyUpdated;
+                liveRotateCmds.push_back(cmd);
+                watchGroupObjects(layer, gid, 0.0, 0.0);
+            }
         }
     }
 
@@ -1412,7 +1643,8 @@ namespace {
     // moved along their current motion during a prediction (where they'll be k steps
     // later), and put back exactly afterwards.
     // v2.68: curved paths (rotate triggers move objects around a center, Orbit's saws).
-    // v2.75+: eased movement across all 19 GD easing styles and fast cross-section movers.
+    // v3.9: exact evaluation of all 19 GD easing styles (0..18) at any move time via
+    // GJEffectManager's live GroupCommandObject2 table + command hooks, plus fast cross-section movers.
     struct Mover {
         GameObject* object;
         prediction_policy::MoverState state;
@@ -1424,10 +1656,8 @@ namespace {
     std::vector<Mover> movers;
 
     void addMoverForObject(GameObject* object, Watched const& w) {
-        for (auto const& existing : movers) {
-            if (existing.object == object) {
-                return;
-            }
+        if (placedMovers.contains(object)) {
+            return;
         }
         prediction_policy::MoverSample sample {};
         sample.x = object->m_positionX;
@@ -1458,10 +1688,54 @@ namespace {
                 if (gid <= 0) {
                     continue;
                 }
-                for (auto const& mc : activeMoveCmds) {
-                    if (mc.cmd.groupID == gid && mc.cmd.elapsed < mc.cmd.duration &&
+                bool foundLiveMove = false;
+                for (auto const& mc : liveMoveCmds) {
+                    if (mc.groupID == gid && mc.elapsed < mc.duration &&
                         state.moveCmdCount < static_cast<int>(state.moveCmds.size())) {
-                        state.moveCmds[state.moveCmdCount++] = mc.cmd;
+                        state.moveCmds[state.moveCmdCount++] = mc;
+                        foundLiveMove = true;
+                    }
+                }
+                if (!foundLiveMove) {
+                    for (auto const& mc : activeMoveCmds) {
+                        if (mc.cmd.groupID == gid && mc.cmd.elapsed < mc.cmd.duration &&
+                            state.moveCmdCount < static_cast<int>(state.moveCmds.size())) {
+                            state.moveCmds[state.moveCmdCount++] = mc.cmd;
+                        }
+                    }
+                }
+                if (!state.hasRotateCmd) {
+                    for (auto const& rc : liveRotateCmds) {
+                        if (rc.targetGroupID == gid && rc.elapsed < rc.duration) {
+                            state.hasRotateCmd = true;
+                            state.rotateCmd = rc;
+                            if (!state.rotateCmd.hasCenterPoint && w.hasPivot) {
+                                state.rotateCmd.centerX = w.pivotX;
+                                state.rotateCmd.centerY = w.pivotY;
+                                state.rotateCmd.hasCenterPoint = true;
+                            }
+                            if (state.rotateCmd.centerGroupID > 0) {
+                                bool foundCenterLive = false;
+                                for (auto const& cmc : liveMoveCmds) {
+                                    if (cmc.groupID == state.rotateCmd.centerGroupID &&
+                                        cmc.elapsed < cmc.duration &&
+                                        state.centerMoveCmdCount < static_cast<int>(state.centerMoveCmds.size())) {
+                                        state.centerMoveCmds[state.centerMoveCmdCount++] = cmc;
+                                        foundCenterLive = true;
+                                    }
+                                }
+                                if (!foundCenterLive) {
+                                    for (auto const& cmc : activeMoveCmds) {
+                                        if (cmc.cmd.groupID == state.rotateCmd.centerGroupID &&
+                                            cmc.cmd.elapsed < cmc.cmd.duration &&
+                                            state.centerMoveCmdCount < static_cast<int>(state.centerMoveCmds.size())) {
+                                            state.centerMoveCmds[state.centerMoveCmdCount++] = cmc.cmd;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
                 if (!state.hasRotateCmd) {
@@ -1490,36 +1764,63 @@ namespace {
             }
         }
 
-        if (state.moveCmdCount > 0 || state.hasRotateCmd || w.vx != 0.0 || w.vy != 0.0 || w.vrot != 0.0) {
+        // v3.7: if there is no explicit easing command and the object reversed between the last
+        // two steps, leave it unplaced so a collision with it can still veto the prediction.
+        if (state.moveCmdCount == 0 && !state.hasRotateCmd &&
+            mover_policy::oscillating(w.vx, w.vy, w.pvx, w.pvy)) {
+            return;
+        }
+
+        if (state.moveCmdCount > 0 || state.hasRotateCmd || w.vx != 0.0 || w.vy != 0.0 || w.vrot != 0.0 || w.hasPivot) {
             movers.push_back(Mover { object, state, sample.x, sample.y, sample.x, sample.y });
+            placedMovers.insert(object);
         }
     }
 
     void collectMovers() {
         movers.clear();
+        placedMovers.clear();
         if (!buf.predictMovers) {
             return;
         }
-        for (auto* object : movingNow) {
+        if (auto* layer = GameManager::get()->m_playLayer) {
+            if (lastNativeSyncTick != tickCount) {
+                lastNativeSyncTick = tickCount;
+                syncNativeCommands(layer);
+            }
+        }
+        for (auto* object : movingRecent) {
             auto it = watched.find(object);
             if (it == watched.end()) {
                 continue;
             }
-            if (tickCount - it->second.movedTick <= 1) {
+            if (tickCount - it->second.movedTick <= 2) {
                 addMoverForObject(object, it->second);
             }
         }
         // Include objects whose move / rotate command is active right now even on the tick the
         // command was created or while passing through a Back / Bounce / Elastic turnaround apex.
-        if (!activeMoveCmds.empty() || !activeRotateCmds.empty()) {
+        if (!liveMoveCmds.empty() || !liveRotateCmds.empty() || !activeMoveCmds.empty() || !activeRotateCmds.empty()) {
             for (auto const& [object, w] : watched) {
-                if (!object || !object->m_groups || object->m_groupCount <= 0) {
+                if (!object || !object->m_groups || object->m_groupCount <= 0 || placedMovers.contains(object)) {
                     continue;
                 }
                 int gcount = std::min<int>(object->m_groupCount, 10);
                 bool hasActive = false;
                 for (int gi = 0; gi < gcount && !hasActive; ++gi) {
                     int gid = (*object->m_groups)[gi];
+                    for (auto const& mc : liveMoveCmds) {
+                        if (mc.groupID == gid && mc.elapsed < mc.duration) {
+                            hasActive = true;
+                            break;
+                        }
+                    }
+                    for (auto const& rc : liveRotateCmds) {
+                        if (rc.targetGroupID == gid && rc.elapsed < rc.duration) {
+                            hasActive = true;
+                            break;
+                        }
+                    }
                     for (auto const& mc : activeMoveCmds) {
                         if (mc.cmd.groupID == gid && mc.cmd.elapsed < mc.cmd.duration) {
                             hasActive = true;
@@ -1538,10 +1839,13 @@ namespace {
                 }
             }
         }
+        buf.predictedNow = static_cast<int>(movers.size());  // v3.7: shown in the F8 export
     }
 
     void placeMovers(int steps) {
-        double stepDt = buf.tickLength > 0.f ? buf.tickLength : TICK;
+        // PlayerObject::update receives dt in 60-Hz frame units (TICK = 0.25 at 240 Hz), whereas
+        // GJEffectManager move/rotate command durations are in seconds (0.25 / 60.0 = 1/240 s).
+        double stepDt = static_cast<double>(buf.tickLength > 0.f ? buf.tickLength : TICK) / 60.0;
         double playerDx = 0.0;
         double playerDy = 0.0;
         if (steps > 0 && buf.ghost1) {
@@ -1550,6 +1854,7 @@ namespace {
             playerDy = gp.y - buf.simStartP1.y;
         }
         for (auto& m : movers) {
+            placedMovers.insert(m.object);  // v3.7: this collision test sees the predicted spot
             auto pose = prediction_policy::stepMoverState(m.state, steps, stepDt, playerDx, playerDy);
             if (steps <= 1) {
                 m.prevX = m.state.x;
@@ -1656,7 +1961,7 @@ namespace {
     std::filesystem::path memoryFile() {
         // v2.37: slices keyed by the real position. v2.75: _v3, a fresh start after the
         // prediction fixes of v2.61-v2.74 (old files learned from the buggy versions)
-        return std::filesystem::path(Mod::get()->getSaveDir().native()) / "memory" / (memoryKey + "_v3.txt");
+        return saveDirPath() / "memory" / (memoryKey + "_v3.txt");
     }
 
     size_t memorySpots() {
@@ -1909,46 +2214,9 @@ namespace {
         ghost->m_collisionLogRight->removeAllObjects();
         buf.collisionCheckedStep = false;
         layer->checkCollisions(ghost, dt, false);
-        if (!buf.ghostDied && buf.predictMovers && !movers.empty()) {
-            if (!buf.collisionCheckedStep) {
-                static std::vector<GameObject*> empty;
-                empty.clear();
-                layer->collisionCheckObjects(ghost, &empty, 0, dt);
-            }
-            if (!buf.ghostDied) {
-                CCPoint gp = ghost->getPosition();
-                static std::vector<GameObject*> sweep;
-                for (auto& m : movers) {
-                    if (buf.ghostDied) {
-                        break;
-                    }
-                    if (!prediction_policy::needsSweepCheck(m.prevX, m.prevY, m.curX, m.curY, gp.x, gp.y)) {
-                        continue;
-                    }
-                    if (!buf.simDisabled.empty() && buf.simDisabled.contains(m.object)) {
-                        continue;
-                    }
-                    if (!buf.harmless.empty() && buf.harmless.contains(m.object)) {
-                        continue;
-                    }
-                    double alpha = prediction_policy::closestSweepFraction(m.prevX, m.prevY, m.curX, m.curY, gp.x, gp.y);
-                    double sx = m.prevX + alpha * (m.curX - m.prevX);
-                    double sy = m.prevY + alpha * (m.curY - m.prevY);
-                    m.object->setPosition({ static_cast<float>(sx), static_cast<float>(sy) });
-                    m.object->m_positionX = sx;
-                    m.object->m_positionY = sy;
-                    m.object->setObjectRectDirty(true);
-                    m.object->m_isOrientedBoxDirty = true;
-                    sweep.clear();
-                    sweep.push_back(m.object);
-                    layer->GJBaseGameLayer::collisionCheckObjects(ghost, &sweep, 1, dt);
-                    m.object->setPosition({ static_cast<float>(m.curX), static_cast<float>(m.curY) });
-                    m.object->m_positionX = m.curX;
-                    m.object->m_positionY = m.curY;
-                    m.object->setObjectRectDirty(true);
-                    m.object->m_isOrientedBoxDirty = true;
-                }
-            }
+        if (!buf.collisionCheckedStep && buf.predictMovers && !movers.empty()) {
+            std::vector<GameObject*> empty;
+            layer->collisionCheckObjects(ghost, &empty, 0, dt);
         }
     }
 
@@ -2103,6 +2371,17 @@ namespace {
                     pressGhost(buf.ghost2, down);
                 }
             }
+            // v2.97 survival scan: the tap policy holds for `simTapEvery` ticks, lets go for the
+            // same and repeats, instead of one press.
+            if (buf.simTapEvery > 0 && tick >= delay) {
+                bool want = survival_policy::wantsDown(survival_policy::Action::Tap, tick - delay, std::max(2, buf.simTapEvery));
+                if (want != buf.held1) {
+                    pressGhost(buf.ghost1, want);
+                    if (second) {
+                        pressGhost(buf.ghost2, want);
+                    }
+                }
+            }
             if (buf.retapAt >= 0) {
                 // v2.15: a second tap (let go, press, let go): "flip back" for the spider
                 int t = tick - delay - buf.retapAt;
@@ -2181,7 +2460,8 @@ namespace {
                 buf.recordPath->push_back(buf.ghost1->getPosition());
             }
             if (buf.ghostHitPortal) {
-                safe = wave_rescue_policy::portalIsSafe(buf.rejectPortalSafety, tick, delay);
+                // a survival run stops at a portal it can't simulate instead of calling it safe
+                safe = !buf.simPureSurvival && wave_rescue_policy::portalIsSafe(buf.rejectPortalSafety, tick, delay);
                 break;
             }
 
@@ -2213,7 +2493,8 @@ namespace {
             // into obstacles that need your next click. Now: standing on a surface for
             // SPIDER_LAND ticks after the input = the flip is done and safe.
             if (spiderRun) {
-                if (++groundTicks >= st(SPIDER_LAND)) {
+                ++groundTicks;
+                if (!buf.simPureSurvival && groundTicks >= st(SPIDER_LAND)) {
                     safe = true;
                     break;
                 }
@@ -2230,7 +2511,7 @@ namespace {
                 if (landedAt < 0) {
                     landedAt = tick;
                 }
-                if (tick - landedAt >= st(LOOKAHEAD_TAIL)) {
+                if (!buf.simPureSurvival && tick - landedAt >= st(LOOKAHEAD_TAIL)) {
                     safe = true;
                     break;
                 }
@@ -2241,6 +2522,7 @@ namespace {
         if (!movers.empty()) {
             placeMovers(0);  // back exactly where they were
             movers.clear();
+            placedMovers.clear();  // v3.7: outside the simulation nothing is "predicted"
         }
         ++buf.simRuns;
         buf.simTicks += tick + 1;
@@ -2447,7 +2729,7 @@ namespace {
     // Prefer a fully safe timing. For an early airborne press, fall back to an
     // activation of that same orb even if the predicted path later crashes.
     int alignOrb(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int horizon, int releaseAfter, int learned, int* landed,
-        bool fullOnly, bool preferOrb, bool groundPress, bool& originalOrbUsed, int* judgedWith = nullptr, bool shipAlign = false) {
+        bool fullOnly, bool preferOrb, bool groundPress, bool& originalOrbUsed, bool shipAlign = false) {
         originalOrbUsed = false;
         buf.orbWasGround = false;
         int window = st(std::clamp(buf.orbWindow, 1, MAX_TICKS));
@@ -2457,22 +2739,12 @@ namespace {
         buf.orbWasTiming = false;
         buf.orbWasGround = false;
 
-        // v2.95: the reach is at least the alignment window, but never shorter than the stage's
-        // max delay. A press made just in front of an orb whose distance is under the stage's
-        // buffer used to be "inside the window" and only ever searched with a setting-sized
-        // look-ahead; the crash behind the orb was past the end of it, the orb path read safe
-        // and the click passed through unsaved. How early you are is how much delay the buffer
-        // can hold, so the search now spans that whole distance.
-        int reach = st(std::clamp(std::max(buf.orbWindow, buf.ticksAll), 1, MAX_TICKS));
-
         // 1. Cheap probe: without pressing, does the ghost reach an orb soon?
         // v2.94: a press that already touches one orb may be aimed at the NEXT one (frame
         // perfect ship orb chains, "jumps through gaps" orbs) - if the first orb's own timings
         // cannot be used, the probe is re-run letting go first so the next orb is found.
-        // v2.95: the probe must always be the long one. The short probe stopped at the old
-        // window, so a frame-perfect orb a few ticks past it was never seen at all.
         buf.skipPress = true;
-        simulate(layer, p1, p2, dual, 0, true, reach + 2, -1, reach + 2, &end);
+        simulate(layer, p1, p2, dual, 0, true, window + 2, -1, window + 2, &end);
         // v2.94: if nothing is inside the alignment window, look further ahead (up to the
         // stage's max delay). An orb in open air has nothing above or below it, so pressing
         // now is "safe", the press was applied right away and the orb was never clicked -
@@ -2483,13 +2755,8 @@ namespace {
         }
         // v2.94: ship is never held back by a far-away orb - that would change its line for
         // ticks where you were just flying. Ship orbs are handled inside the window only.
-        // v2.95: at least the old 30-frame probe, and never longer than the stage's max delay -
-        // a hold the buffer could not produce is not reachable anyway, and the orb's lateral
-        // distance is not the delay the press needs.
-        int probeEnd = shipAlign ? std::min(window, reach) : stageCap;
-        // v2.95: ground presses probe too. "Click the orb from the platform" is an orb a few
-        // ticks past the alignment window, and skipping the probe left it to the plain jump.
-        if (buf.firstOrbTick < 0 && fullOnly && !shipAlign && probeEnd > window && clickMs() < buf.budgetMs * 0.5) {
+        int probeEnd = shipAlign ? window : std::min(stageCap, st(120));  // 30 frames ahead is plenty
+        if (buf.firstOrbTick < 0 && !groundPress && fullOnly && !shipAlign && probeEnd > window && clickMs() < buf.budgetMs * 0.5) {
             simulate(layer, p1, p2, dual, 0, true, probeEnd + 2, -1, probeEnd + 2, &end);
         }
         buf.skipPress = false;
@@ -2499,10 +2766,7 @@ namespace {
         // v2.82: candidate presses span the whole pass through the orb (the no-press
         // probe saw exactly how long you're inside it), not just the first 6 ticks
         // (1.5f). A frame-perfect orb usually has to be clicked deep inside it.
-        // v2.95: and they span the full reach, not only the old window.
-        // v2.95: never shorter than the old +6t scan, even when the orb is further away than the
-        // stage's max delay: those first ticks are the ones the buffer can actually deliver.
-        int scanEnd = std::max(std::min(reach, lastTouch >= touch ? lastTouch + 1 : touch + st(6)), touch + st(6));
+        int scanEnd = std::min(window, lastTouch >= touch ? lastTouch + 1 : touch + st(6));
         // v2.83: the old +6t scans always finish again. v2.82 put the budget cut at
         // the top of the whole-orb loop, so at high FPS it could stop before even
         // the old range ran. Past these limits the scan is opportunistic, and a
@@ -2518,11 +2782,25 @@ namespace {
         // made safe", the shifted ghost is 0.6px away and may legitimately touch the orb a tick
         // earlier or later - what matters is that it survives, not which orb it used. Requiring the
         // same orb there made almost every click "fragile" and sent it down the re-time path.
-        auto holdsUp = [&](int k, int need, int judge, bool sameOrb = true) {
+        // v3.3: an orb click is a TAP. Every orb run used to be scored with your usual hold
+        // (holdEstimate(), ~12 ticks), so a click that is fine read as a death - the ghost keeps
+        // the button down for 3 more frames and flies into the next thing - and it was moved.
+        // A moved orb click is a late orb click: "99% of the time the orb clicks too late".
+        const int orbTapRelease = releaseAfter > 0 ? std::max(1, st(2)) : -1;
+        auto orbScore = [&](int k) {
+            SimEnd e;
+            int ret = simulate(layer, p1, p2, dual, k, true, horizon, releaseAfter, horizon, &e);
+            if (orbTapRelease > 0 && releaseAfter > orbTapRelease) {
+                SimEnd te;
+                int tapRet = simulate(layer, p1, p2, dual, k, true, horizon, orbTapRelease, horizon, &te);
+                ret = std::max(ret, tapRet);
+            }
+            return ret;
+        };
+        auto holdsUp = [&](int k, int need, bool sameOrb = true) {
             for (float off : { orbShift, -orbShift }) {
                 buf.ghostShiftX = off;
-                SimEnd e;
-                int ret = simulate(layer, p1, p2, dual, k, true, judge, releaseAfter, judge, &e);
+                int ret = orbScore(k);
                 bool ok = ret >= need && (!sameOrb || prediction_policy::sameOrb(targetOrb, buf.usedOrb));
                 buf.ghostShiftX = 0.f;
                 if (!ok) {
@@ -2532,34 +2810,56 @@ namespace {
             return true;
         };
 
-        // v2.95: an orb you are already touching is always an orb click, on the ground too.
-        // Before, a ground press sitting on an orb returned at "ground jump is safe" whenever the
-        // jump happened to survive its look-ahead, and the press reached the game as a plain jump
-        // instead of firing the orb you clicked.
-        bool onOrb = prediction_policy::pressOnOrb(touch, buf.queue.empty());
-        // v2.95: the orb pass gets a longer look-ahead than the setting-sized one. A press that
-        // is early for an orb chain (or for the obstacle right behind the orb) only shows its
-        // crash past the old end, read "safe" there and was passed through - the "nothing beats
-        // my click" case. One extra well-spaced orb's worth per orb in the pass, capped so big
-        // stages don't turn every orb click into a whole-level simulation.
-        int orbChain = touch >= 0 ? std::clamp((lastTouch >= touch ? lastTouch : touch) / st(24) + 1, 1, 4) : 1;
-        int orbHorizon = prediction_policy::orbChainLookahead(horizon, orbChain, st(24), st(260));
-        // v2.95: ship keeps its v2.94 judgement horizon exactly. A longer one would call a
-        // working feather unsafe and send it down the re-time path that pushed the ship off its
-        // line - the complaint v2.94 fixed.
-        int orbJudge = shipAlign ? horizon : orbHorizon;
-        if (judgedWith) {
-            *judgedWith = orbJudge;
-        }
+        // v2.98: an orb counts as "clicked by this press" only when it fires at the press, within
+        // a couple of ticks. A ghost that is still holding when it reaches a ring later activates
+        // it then, and calling that "your click" is what hid every early orb press: pressing now
+        // looked safe (the held ghost clicked the ring it fell into), so nothing was ever moved
+        // onto the orb, and the real tap - which ends far earlier - never fired it at all.
+        auto usesNearPress = [&](int k) {
+            return prediction_policy::sameOrb(targetOrb, buf.usedOrb) &&
+                prediction_policy::orbFiresAtPress(buf.orbUsedTick, k, st(4));
+        };
 
-        if (touch >= 0 && (touch <= reach || onOrb)) {
+        if (touch >= 0 && touch <= window) {
             // 2. Pressing now already uses an orb (e.g. held into it).
-            int now = simulate(layer, p1, p2, dual, 0, true, orbJudge, releaseAfter, orbJudge, &end);
+            int now = simulate(layer, p1, p2, dual, 0, true, horizon, releaseAfter, horizon, &end);
             buf.orbNowRet = now;
+            bool tapSaved = false;
+            if (orbTapRelease > 0 && releaseAfter > orbTapRelease) {
+                SimEnd te;
+                int tapNow = simulate(layer, p1, p2, dual, 0, true, horizon, orbTapRelease, horizon, &te);
+                if (tapNow > now) {
+                    now = tapNow;
+                    tapSaved = true;
+                    buf.orbNowRet = now;
+                    if (buf.explain) {
+                        trace += fmt::format(" (tap {}t)", tapNow);
+                    }
+                }
+            }
+            // v2.99: does this press fire the orb itself? If not, "press now" is not the bar to beat.
+            // A tap that ends before the ring just leaves you falling, so the run that matters for
+            // comparison is doing nothing at all - otherwise a phantom orb activation later in the
+            // press-now run made every real orb timing look worse than pressing now.
+            bool clickFiresOrb = usesNearPress(0);
+            if (!clickFiresOrb && now > 0) {
+                int idle = simulate(layer, p1, p2, dual, 0, false, horizon, -1, horizon, &end);
+                if (idle < now) {
+                    now = idle;
+                    buf.orbNowRet = now;
+                    if (buf.explain) {
+                        trace += fmt::format(" (idle {}t)", idle);
+                    }
+                }
+            }
+            bool pressAlreadyWorks = clickFiresOrb && now >= horizon;
             // v2.94: a ship press that already survives is NEVER moved. Holding a feather back to
             // catch an orb would change the ship's line for those ticks - ship orb clicks are
             // aligned only when the press as made is not safe (then the orb is what saves it).
-            if (prediction_policy::leaveSafeInput(shipAlign, now >= orbJudge) && !(buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2))) {
+            // v3.6 tried to reach for orbs from a safe ship press that missed them; it took
+            // presses away from the normal ship rules and did not help, so v3.8 is back to the
+            // v3.5.1 rule: a ship press that already survives is left exactly where it is.
+            if (prediction_policy::leaveSafeInput(shipAlign, now >= horizon) && !(buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2))) {
                 buf.orbClick = buf.assumeOrbs;
                 return 0;
             }
@@ -2567,7 +2867,7 @@ namespace {
             // held player happens to pass through an orb many ticks later (that press is not an
             // orb click, and re-timing it was a waste of the budget). A press that activates an
             // orb and already survives the look-ahead counts too: a working click is left alone.
-            bool nowUses = (buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2)) || (buf.orbUsedTick >= 0 && now >= orbJudge);
+            bool nowUses = usesNearPress(0);
             // If the player's actual timing already activates an orb, never change
             // that decision just because a prediction dislikes the resulting path.
             // v2.86: with "Orb timing" on, a press inside the orb whose path does NOT
@@ -2576,7 +2876,7 @@ namespace {
             // A click that is already fully safe is always left exactly where it is.
             bool retimingOrb = false;
             if (nowUses) {
-                bool nowSafe = now >= orbJudge;
+                bool nowSafe = now >= horizon;
                 // v2.90: an orb click that only works at the exact predicted spot is one that dies
                 // for real - a fraction of a tick either way and the press lands outside the orb.
                 // That is why almost every orb click read "safe" and never got saved: re-time it
@@ -2584,13 +2884,17 @@ namespace {
                 // v2.94: ship orb clicks keep their timing too (same rule as ship presses): a
                 // straight-fly feather into an orb that works is not retimed for a fraction of a
                 // tick, which only moved the ship off its line.
-                if (nowSafe && buf.robustSaves && !shipAlign && clickMs() < buf.budgetMs && !holdsUp(0, orbJudge, orbJudge, false)) {
+                if (nowSafe && buf.robustSaves && !shipAlign && clickMs() < buf.budgetMs && !holdsUp(0, horizon, false)) {
                     nowSafe = false;
                     if (buf.explain) {
                         trace += " (safe only at the exact spot)";
                     }
                 }
                 if (!buf.orbTiming || nowSafe) {
+                    if (buf.explain && nowSafe) {
+                        say("orb: your click survives as a tap ({}t{}) - left exactly where you made it", now,
+                            tapSaved ? ", 3 more frames of hold would have killed it" : "");
+                    }
                     originalOrbUsed = true;
                     buf.orbClick = buf.assumeOrbs;
                     return 0;
@@ -2607,10 +2911,7 @@ namespace {
                 // when the jump is fine - an orb in open air used to be skipped entirely because
                 // nothing above or below it made the jump look like a death.
                 bool nearOrb = prediction_policy::groundOrbIntent(touch, st(prediction_policy::GROUND_ORB_REACH));
-                // v2.95: `onOrb` (you are standing in the orb right now) overrides the jump:
-                // clicking an orb from a platform is the orb's click even when the plain jump
-                // would have survived, and returning here left the mod jumping past it.
-                if (now >= orbJudge && !nearOrb && !onOrb) {
+                if (now >= horizon && !nearOrb) {
                     // your ground jump is fine and there's no orb on you: leave it.
                     if (buf.explain) {
                         trace += " (ground jump is safe)";
@@ -2618,20 +2919,18 @@ namespace {
                     buf.orbClick = buf.assumeOrbs;
                     return 0;
                 }
-                if (buf.explain && now >= orbJudge) {
+                if (buf.explain && now >= horizon) {
                     trace += " (orb on you)";
                 }
                 // v2.94: the jump dies (v2.93) or the orb is on you - try the orb ticks. If no
                 // tick inside the orb beats pressing now, the click goes through untouched.
-                buf.orbWasGround = !nowUses && now < orbJudge;
+                buf.orbWasGround = !nowUses && now < horizon;
             }
-            // v2.95: `onOrb` in the air needs no extra handling - a press that is already on an
-            // orb is that orb's click, so the scan below moves it for a tick inside the orb that
-            // lives clearly longer than the click you made.
             // Learned timings are valid only for the specific first orb ahead.
-            if (targetOrb && learned > 0 && learned <= reach) {
-                int ret = simulate(layer, p1, p2, dual, learned, true, orbJudge, releaseAfter, orbJudge, &end);
-                if (prediction_policy::sameOrb(targetOrb, buf.usedOrb) && ret >= orbJudge) {
+            // v3.2: and never a learned delay that would land outside the orb you are clicking.
+            if (targetOrb && learned > 0 && learned <= window && (!retimingOrb || learned <= touch + st(8))) {
+                int ret = simulate(layer, p1, p2, dual, learned, true, horizon, releaseAfter, horizon, &end);
+                if (usesNearPress(learned) && ret >= horizon) {
                     *landed = ret;
                     buf.orbClick = buf.assumeOrbs;
                     return learned;
@@ -2643,22 +2942,34 @@ namespace {
                 //    longest wins (earliest on a tie), instead of simply the first that hits
                 //    the orb: where in the orb you click changes where the orb sends you.
                 int bestRet = -1;
+                bool bestSafe = false;  // v3.2: a run that clears the look-ahead beats any longer death
                 int fallbackK = 0, fallbackRet = -1;
-                // v2.95: a ground press whose jump is a death, or a press sitting on an orb,
-                // is an orb click just like an airborne one - its fallback onto the orb used to
-                // be disabled (preferOrb was "airborne only"), so the dying jump went through.
-                bool wantOrb = preferOrb || onOrb || buf.orbWasGround;
                 int runStart = -1, safeStart = -1, safeEnd = -1;
                 // v2.87: re-timing never uses the very last tick you are still touching the orb
                 // on - a prediction that is a fraction of a tick off would put the press outside
                 // the orb and the click would do nothing at all.
                 int endK = retimingOrb ? std::min(scanEnd, std::max(touch + 1, lastTouch)) : scanEnd;
+                // v3.2: a press that ALREADY fires the orb is a click you made on the orb - it gets
+                // nudged by at most 2 frames, never re-planned. A long "still touching" window (or
+                // the middle of a safe run) used to move such a press 10+ frames out, which delivered
+                // it long after the orb: "ORB timing +43t (10.75f)" on every click and the orb never
+                // fired. Nothing outside touch+2f is still your click.
+                if (retimingOrb) {
+                    endK = std::min(endK, touch + st(8));
+                }
                 for (int k = std::max(1, touch - 1); k <= endK; ++k) {
                     if (k > legacyAlignEnd && clickMs() > buf.budgetMs) {
                         break;
                     }
-                    int ret = simulate(layer, p1, p2, dual, k, true, orbJudge, releaseAfter, orbJudge, &end);
-                    bool uses = prediction_policy::sameOrb(targetOrb, buf.usedOrb);
+                    // v3.3: hold and tap are both tried; an orb timing that only works as a tap
+                    // is the timing you actually make.
+                    int ret = simulate(layer, p1, p2, dual, k, true, horizon, releaseAfter, horizon, &end);
+                    if (orbTapRelease > 0 && releaseAfter > orbTapRelease) {
+                        SimEnd te;
+                        int tapRet = simulate(layer, p1, p2, dual, k, true, horizon, orbTapRelease, horizon, &te);
+                        ret = std::max(ret, tapRet);
+                    }
+                    bool uses = usesNearPress(k);
                     if (buf.explain) {
                         trace += fmt::format(" +{}:{}{}", k, ret, uses ? "o" : "-");
                     }
@@ -2666,12 +2977,12 @@ namespace {
                         break;
                     }
                     // Even if no path is predicted safe, preserve the requested first orb.
-                    if (prediction_policy::betterOrbFallback(wantOrb, uses, ret, fallbackRet)) {
+                    if (prediction_policy::betterOrbFallback(preferOrb, uses, ret, fallbackRet)) {
                         fallbackK = k;
                         fallbackRet = ret;
                     }
                     // v2.82: track the longest fully-safe tick run, centre picked below
-                    if (uses && ret >= orbJudge) {
+                    if (uses && ret >= horizon) {
                         if (runStart < 0) {
                             runStart = k;
                         }
@@ -2695,39 +3006,48 @@ namespace {
                     // v2.92: when the click you made is a death, any tick inside the orb that lives
                     // longer is an improvement - refusing them all meant the mod said "your click
                     // beats the timing" and let a wrong click through untouched.
-                    // v2.95: the "nothing beats my click" case. When the click you made is
-                    // itself a death, an early press used to require a tick inside the orb that
-                    // clears the WHOLE look-ahead; a tick that pushes the crash plainly past the
-                    // orb (and the late-crash line) lost to nothing and the raw click was passed
-                    // straight through. That tick is now a save - for a press made on the orb and
-                    // for one held into it, including the fully-safe-rule modes (cube, robot).
-                    // A re-time of an orb click keeps its own v2.92 rule instead (any tick that
-                    // lives longer than the click you made, or the late-crash rule).
-                    bool full = ret >= orbJudge;
-                    bool dying = now < orbJudge;
-                    // v2.95: the late-crash line is what makes a dying click's orb timing a real
-                    // save - the tick lands in the orb and the crash that is left belongs to the
-                    // obstacle behind it. Without this every such tick lost to nothing and the
-                    // raw click was passed through unsaved ("nothing beats my click").
-                    bool late = prediction_policy::orbLateSave(now, ret, orbJudge,
-                        buf.lateCrash > 0 ? st(buf.lateCrash) : 0, retimingOrb ? st(12) : st(ORB_RETIME_MARGIN));
-                    // v2.94: deep-scan ticks and cube / robot / ship orb paths keep their
-                    // fully-safe rule; a click that already works is never replaced by a later
-                    // death (that is `dying`, below).
-                    bool needsFull = fullOnly || (!retimingOrb && k > legacyAlignEnd);
-                    if (!prediction_policy::orbPickUsable(uses, retimingOrb, full, late, needsFull, dying,
-                            retimingOrb ? ret > now : ret >= now)) {
+                    bool lateOK = retimingOrb && buf.lateCrash > 0 && ret >= st(buf.lateCrash) && ret >= now + st(12);
+                    // v2.99: a press that does not fire the orb is compared against doing nothing, not
+                    // against a press-now run that happens to have clicked a ring on the way down. Such
+                    // a tick is taken when it clears the whole look-ahead, or when it clearly buys time
+                    // and the crash it leaves is the next obstacle (the same late-crash line best-effort
+                    // saves already use) - that is the "2 frames of buffer would get me past" case.
+                    bool lateFromIdle = !retimingOrb && !clickFiresOrb && buf.lateCrash > 0 && ret >= st(buf.lateCrash) &&
+                        ret >= now + st(12);
+                    bool good = retimingOrb ? (ret >= horizon || (now < horizon && ret > now) || lateOK)
+                                            : pressAlreadyWorks ? ret >= std::min(now, horizon)
+                                                                : (ret >= horizon || lateFromIdle || ret >= now + st(4));
+                    // the whole-look-ahead rule is for clicks that already work: when the press misses
+                    // the orb it is exactly the click that needs moving, so it does not apply
+                    if (!uses || !good || (!retimingOrb && pressAlreadyWorks && (fullOnly || k > legacyAlignEnd) && ret < horizon)) {
                         continue;
                     }
-                    if (ret > bestRet) {
+                    // v2.94: an airborne press that already works without the orb is only moved
+                    // onto it for a timing that clears the WHOLE look-ahead. Before, moving it
+                    // only had to not die sooner than missing it, so orbs were "clicked" into a
+                    // later death - the "clicks aren't even good" complaint. Cubes keep the
+                    // old fully-safe rule (fullOnly already covers them), ship included.
+                    if (!retimingOrb && !groundPress && now >= horizon && !fullOnly && ret < horizon) {
+                        continue;
+                    }
+                    // v3.2: `ret` counts ticks from NOW, and a delayed run has delay+horizon ticks to
+                    // live in - so a run that never clears anything could report 295t and out-rank a
+                    // genuinely safe run at 252t. That is how a click on an orb got pushed 10 frames
+                    // out ("ORB timing +43t (10.75f)") and the orb never fired. A clearing run always
+                    // wins; among those the earliest, and only then the longest death.
+                    bool isSafe = ret >= horizon;
+                    if ((isSafe && !bestSafe) || (isSafe == bestSafe && ret > bestRet)) {
+                        bestSafe = isSafe;
                         bestRet = ret;
                         found = k;
                         *landed = ret;
                     }
                 }
                 if (safeStart >= 0) {
-                    found = (safeStart + safeEnd) / 2;
-                    *landed = orbJudge;
+                    // v3.2: a click that already fires the orb takes the EARLIEST tick that clears -
+                    // the middle of the safe window is not your click, it is 10 frames later.
+                    found = retimingOrb ? safeStart : (safeStart + safeEnd) / 2;
+                    *landed = horizon;
                 }
                 if (retimingOrb && found > 0) {
                     // v2.87/v2.88: a re-timed orb click should work in a real run too, not only at
@@ -2737,16 +3057,16 @@ namespace {
                     // none of them is robust the best pick is still used (and the log says
                     // "fragile") - refusing to click at all was the worse outcome.
                     int need = *landed;
-                    if (buf.robustSaves && clickMs() < buf.budgetMs && !holdsUp(found, need, orbJudge)) {
+                    if (buf.robustSaves && clickMs() < buf.budgetMs && !holdsUp(found, need)) {
                         int pick = 0;
                         if (safeStart >= 0) {
                             for (int k = safeStart; k <= std::min(safeEnd, endK); ++k) {
                                 if (clickMs() > buf.budgetMs) {
                                     break;
                                 }
-                                if (k != found && holdsUp(k, orbJudge, orbJudge)) {
+                                if (k != found && holdsUp(k, horizon)) {
                                     pick = k;
-                                    *landed = orbJudge;
+                                    *landed = horizon;
                                     break;
                                 }
                             }
@@ -2755,7 +3075,7 @@ namespace {
                             if (clickMs() > buf.budgetMs) {
                                 break;
                             }
-                            if (holdsUp(k, need, orbJudge)) {
+                            if (holdsUp(k, need)) {
                                 pick = k;
                             }
                         }
@@ -2777,9 +3097,10 @@ namespace {
                     // orb. An airborne / ship press in front of an orb is that orb's click, so it
                     // is still held onto it when the orb path lives long enough for the crash to
                     // clearly be the NEXT obstacle (the same late-crash line best-effort saves use).
-                    // v2.95: `onOrb` is the same intent - a press already on the orb is that
-                    // orb's click, so its best activation is kept even when no path is fully safe.
-                    if (now < orbJudge || fallbackRet >= st(buf.lateCrash) || fallbackRet >= now) {
+                    // v2.99: when the press misses the orb, the fallback only has to beat doing
+                    // nothing - but by at least a frame, so a tick that changes nothing isn't taken.
+                    int margin = clickFiresOrb ? 0 : st(4);
+                    if (now < horizon || fallbackRet >= st(buf.lateCrash) || fallbackRet >= now + margin) {
                         found = fallbackK;
                         *landed = fallbackRet;
                     }
@@ -2791,34 +3112,26 @@ namespace {
                     trace.empty() ? " (nothing to try)" : trace, found > 0 ? fmt::format("+{}t", found) : std::string("no pick"));
             }
         }
-        else if (touch > window && touch > 0 && touch <= probeEnd && fullOnly && !shipAlign) {
+        else if (touch > window && touch <= probeEnd && !groundPress && fullOnly && !shipAlign) {
             // v2.94: the orb is further ahead than the alignment window. Hold the press until a
             // tick inside it that clears the whole look-ahead - this is what used to do nothing
-            // at all (press applied to the game, orb missed, fall).
-            // v2.95: a far orb whose path only dies to what is behind it is still that orb's
-            // click: a timing that lives clearly past your click (and the late-crash line) is
-            // now used instead of the press going through unsaved. That is the other half of
-            // "nothing beats my click" - the orb was never reached at all.
-            int farChain = std::clamp((lastTouch >= touch ? lastTouch : touch) / st(24) + 1, 1, 4);
-            int farHorizon = prediction_policy::orbChainLookahead(orbHorizon, farChain, st(24), st(320));
-            int now = simulate(layer, p1, p2, dual, 0, true, farHorizon, releaseAfter, farHorizon, &end);
-            buf.orbNowRet = now;
+            // at all (press applied to the game, orb missed, fall). Only cube-style airborne
+            // presses take this path, and only with a path that is fully safe.
             int endK = std::min({ lastTouch >= touch ? lastTouch + 1 : touch + st(6), touch + st(6), probeEnd });
             int runStart = -1, safeStart = -1, safeEnd = -1;
-            int lateK = 0, lateRet = -1;
             for (int k = std::max(1, touch - 1); k <= endK; ++k) {
                 if (clickMs() > buf.budgetMs) {
                     break;
                 }
-                int ret = simulate(layer, p1, p2, dual, k, true, farHorizon, releaseAfter, farHorizon, &end);
-                bool uses = prediction_policy::sameOrb(targetOrb, buf.usedOrb);
+                int ret = simulate(layer, p1, p2, dual, k, true, horizon, releaseAfter, horizon, &end);
+                bool uses = usesNearPress(k);
                 if (buf.explain) {
                     trace += fmt::format(" +{}:{}{}", k, ret, uses ? "o" : "-");
                 }
                 if (end == SimEnd::StopSearch) {
                     break;
                 }
-                if (uses && ret >= farHorizon) {
+                if (uses && ret >= horizon) {
                     if (runStart < 0) {
                         runStart = k;
                     }
@@ -2830,25 +3143,11 @@ namespace {
                 else {
                     runStart = -1;
                 }
-                if (uses && ret > lateRet && prediction_policy::orbLateSave(now, ret, farHorizon,
-                        buf.lateCrash > 0 ? st(buf.lateCrash) : 0, st(ORB_RETIME_MARGIN))) {
-                    lateK = k;
-                    lateRet = ret;
-                }
             }
             if (safeStart >= 0) {
                 found = (safeStart + safeEnd) / 2;
-                *landed = farHorizon;
+                *landed = horizon;
                 buf.orbWasTiming = false;
-            }
-            else if (lateK > 0 && now < farHorizon) {
-                // v2.95: best effort, only when the click you made is itself a death - this
-                // timing is the orb's click and it pushes the crash plainly further out. A
-                // press that already works is never swapped for one that dies later.
-                found = lateK;
-                *landed = lateRet;
-                buf.orbWasTiming = false;
-                buf.orbWasGround = groundPress;
             }
             if (buf.explain) {
                 say("orb ahead at t{} (outside the {}t window): hold the press |{} => {}", touch, window,
@@ -3331,7 +3630,7 @@ namespace {
     std::string lastBench;        // last result, for the stats popup
 
     std::filesystem::path benchFile() {
-        return std::filesystem::path(Mod::get()->getSaveDir().native()) / "bench" / (memoryKey + ".txt");
+        return saveDirPath() / "bench" / (memoryKey + ".txt");
     }
 
     size_t benchSavedTicks() {
@@ -3496,10 +3795,9 @@ namespace {
             100.0 * matched / r.track.size(), end);
         say("run check: {} | max error {:.1f}u{} | {:.0f} ms", lastBench, maxErr,
             std::abs(r.dt - buf.tickLength) > 1e-4f ? " | recorded at another frame rate" : "", ms);
-        std::filesystem::path saveDir(Mod::get()->getSaveDir().native());
         std::error_code ec;
-        std::filesystem::create_directories(saveDir, ec);
-        std::ofstream(saveDir / "run-check-results.txt", std::ios::app)
+        std::filesystem::create_directories(saveDirPath(), ec);
+        std::ofstream(saveDirPath() / "run-check-results.txt", std::ios::app)
             << Mod::get()->getVersion().toVString() << ' ' << memoryKey << ": " << lastBench << '\n';
     }
 
@@ -3860,6 +4158,30 @@ namespace {
         return true;
     }
 
+    // v3.1: never skip the orb you clicked. A press that fires an orb is only ever delivered on
+    // a tick that still fires that same orb; if the delay the search wants would leave the orb
+    // behind, the press goes through exactly as you made it (0 = deliver now).
+    int keepOrbDelay(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int k, int horizon, int releaseAfter) {
+        if (k <= 0 || !buf.orbKeepOrb) {
+            return k;
+        }
+        if (buf.orbKeepLast >= 0 && k > buf.orbKeepLast) {
+            k = std::max(1, buf.orbKeepLast);
+        }
+        SimEnd e;
+        simulate(layer, p1, p2, dual, k, true, horizon, releaseAfter, horizon, &e);
+        if (buf.orbUsedTick < 0 || buf.usedOrb != buf.orbKeepOrb) {
+            if (buf.explain) {
+                say("orb kept: holding your press +{}t would miss the orb you clicked - your click goes through now", k);
+            }
+            return 0;
+        }
+        if (buf.explain) {
+            say("orb kept: your press +{}t still fires the orb you clicked", k);
+        }
+        return k;
+    }
+
     bool intercept(GJBaseGameLayer* self, bool down, bool isPlayer1) {
         clickStart = std::chrono::steady_clock::now();
         clickBudget();
@@ -3879,7 +4201,13 @@ namespace {
         bool dual = !twoPlayer && layer->m_gameState.m_isDualMode && layer->m_player2;
 
         buf.isPlayer1 = isPlayer1;
+        // v2.97: your own click always wins over the survival scan
+        buf.autoAction = survival_policy::Action::None;
+        buf.pickReleased = false;
+        buf.sinceScan = std::max(12, buf.survivalStride);
         buf.realInput = down;
+        buf.orbKeepOrb = nullptr;
+        buf.orbKeepLast = -1;
         buf.shipStraight = false;
         if (buf.autoReleased) {
             // the game already let go for you: your real release has nothing left to do
@@ -3942,12 +4270,6 @@ namespace {
         // to a different orb. Pending input sequences must stay ordered, however.
         bool touchingOrb = (p1->m_touchingRings && p1->m_touchingRings->count() > 0) ||
             (p2 && p2->m_touchingRings && p2->m_touchingRings->count() > 0);
-        // v2.95: on the ground a press is a JUMP, so an orb you are standing in never fires -
-        // unless "also from the ground" is on. With it off, a ground press went straight to the
-        // game through passOrbPress below and the jump into the obstacle was never predicted at
-        // all (the "it won't even let me click it" case). Such a press now goes through orb
-        // alignment when the jump is a death, so it is held until the ghost is inside the orb.
-        bool groundedOnOrb = touchingOrb && p1->m_isOnGround && (!p2 || p2->m_isOnGround) && !buf.orbAlignGround;
         // v2.86: "Orb timing" used to do nothing at all for the clicks that actually hit
         // an orb: a press made inside an orb was always passed straight to the game, so
         // neither the window nor the timing setting could change an orb click. With orb
@@ -3958,7 +4280,7 @@ namespace {
         bool orbRetime = down && touchingOrb && buf.queue.empty() && buf.smart && buf.orbAlign && buf.orbTiming &&
             !p1->m_isDart && !(p2 && p2->m_isDart) &&
             (p1->m_isOnGround && (!p2 || p2->m_isOnGround) ? buf.orbAlignGround : true);
-        if (prediction_policy::passOrbPress(down, touchingOrb && !groundedOnOrb, buf.queue.empty(), orbRetime)) {
+        if (prediction_policy::passOrbPress(down, touchingOrb, buf.queue.empty(), orbRetime)) {
             buf.appliedInput = true;
             if (buf.explain) {
                 say("pass press: touching an orb (player's timing)");
@@ -4149,14 +4471,19 @@ namespace {
             // path clears the whole look-ahead, never just when it dies later than pressing now.
             bool fullOnlyAlign = cubeOnly || anyRobot || anyShip;  // v2.84: robot gets cube's rule
             int orbLanded = 0;
-            int orbJudged = 0;  // v2.95: the look-ahead the orb path was actually judged with
             bool originalOrbUsed = false;
-            // Previously failed saves should not permanently block an airborne orb
-            // press: the player may still want that orb despite a predicted death.
-            int k = memorySaysSkip(sliceOf(p1)) && grounded
-                ? 0
-                : alignOrb(layer, p1, p2, dual, horizon, releaseAfter, memoryDelay(sliceOf(p1)), &orbLanded, fullOnlyAlign, !grounded, grounded,
-                      originalOrbUsed, &orbJudged, anyShip);
+            // v3.8: level memory is never allowed to switch orb alignment off. A remembered
+            // "skip" here means a made-up delay kept dying at this spot, so the generic search
+            // skips it - but an orb press is your click on an orb, not a made-up delay, and
+            // memory learning to skip here (from the versions where clicks were re-timed by a
+            // macro) is exactly how orb timing and alignment silently stopped working at spots
+            // you had died at. Memory still skips the generic search below.
+            bool memSkip = memorySaysSkip(sliceOf(p1)) && grounded;
+            int k = alignOrb(layer, p1, p2, dual, horizon, releaseAfter, memoryDelay(sliceOf(p1)), &orbLanded, fullOnlyAlign, !grounded, grounded,
+                originalOrbUsed, anyShip);
+            if (memSkip && buf.explain) {
+                say("orb: memory says skip this spot, the orb press is aligned anyway (memory only skips made-up delays)");
+            }
             if (originalOrbUsed) {
                 buf.appliedInput = down;
                 return false;
@@ -4167,31 +4494,20 @@ namespace {
                 return false;
             }
             if (k > 0) {
-                // v2.95: the orb path is judged against its own (longer) look-ahead, so the log
-                // and the save bookkeeping use that instead of the setting-sized one.
-                int orbNeed = orbJudged ? orbJudged : horizon;
+                ++buf.orbsHeld;  // v3.6: visible count of clicks held onto an orb
                 if (buf.orbWasTiming) {
                     say("ORB timing +{}t ({:g}f): your click {}t -> {}t{}", k, k * TICK, buf.orbNowRet, orbLanded,
-                        orbLanded >= orbNeed ? std::string(" (clears the look-ahead)")
+                        orbLanded >= horizon ? std::string(" (clears the look-ahead)")
                                              : fmt::format(" (your click dies at {}t, this one lives longer but still dies later)", buf.orbNowRet));
                 }
                 else if (buf.orbWasGround) {
-                    // v2.95: distinguish "the jump dies and the orb saves it" from "the orb is
-                    // under you, and the click fires it instead of jumping past it".
-                    bool jumpDied = buf.orbNowRet < orbNeed;
-                    if (jumpDied) {
-                        say("ORB press +{}t ({:g}f): your ground jump dies at {}t, the click now lands in the orb -> {}t", k, k * TICK,
-                            buf.orbNowRet, orbLanded);
-                    }
-                    else {
-                        say("ORB press +{}t ({:g}f): your jump left the orb unclicked, the click now fires it -> {}t", k, k * TICK,
-                            orbLanded);
-                    }
+                    say("ORB press +{}t ({:g}f): your ground jump died at {}t, the click now lands in the orb -> {}t", k, k * TICK,
+                        buf.orbNowRet, orbLanded);
                 }
                 else {
                     say("ORB press +{}t ({:g}f) -> {}t", k, k * TICK, orbLanded);
                 }
-                if (orbLanded >= orbNeed) {
+                if (orbLanded >= horizon) {
                     noteSave(layer, k);
                 }
                 decided(layer, p1, p2, dual, k, down, horizon, releaseAfter);
@@ -4211,6 +4527,8 @@ namespace {
         }
 
         buf.sawMover = false;
+        buf.moverHits = 0;
+        buf.moverHitsPredicted = 0;
         buf.trackMovers = buf.avoidMovers || buf.predictMovers;
         SimEnd end;
         bool cubeStyleWave = anyWave && !buf.waveV46;
@@ -4240,6 +4558,17 @@ namespace {
                                  : simulateOrbs(layer, p1, p2, dual, 0, down, horizon, releaseAfter, horizon, &end);
         buf.captureKiller = false;
         buf.trackMovers = false;
+        // v3.1: what your press does with orbs, read before the search overwrites it. If your
+        // click fires an orb, a delayed delivery must still fire THAT orb - holding the press
+        // until you have drifted out of the orb is what "it skips orbs I click" looks like.
+        buf.orbKeepOrb = nullptr;
+        if (buf.orbUsedTick >= 0 && buf.orbUsedTick <= st(2)) {
+            buf.orbKeepOrb = buf.usedOrb;        // your press fires an orb right now
+        }
+        else if (buf.firstOrbTick >= 0 && buf.firstOrbTick <= st(8)) {
+            buf.orbKeepOrb = buf.firstOrb;       // it reaches the orb a couple of frames later
+        }
+        buf.orbKeepLast = buf.lastOrbTick;
         const int baseOrbs = buf.runOrbs;      // v2.90: orbs the ghost clicked for you in that run
         const int baseHarmless = buf.runHarmless;  // v2.91: hazards it ignored as "you're touching it"
 
@@ -4480,15 +4809,33 @@ namespace {
         // at most, so 90 would make the rule dead code. It still has to buy 4 frames over pressing
         // now and live 2 frames past the late-crash line, and it never applies to v4.6 rules.
         int lateLine = anyWave ? std::min(st(buf.lateCrash), st(24)) : st(buf.lateCrash);
+        int lateGain = anyWave ? 16 : 12;
+        // v3.0: an early RELEASE is the same problem in reverse. Letting go two frames too soon
+        // is what kills you, and holding a couple of frames longer is exactly the fix - but a
+        // release used to need the whole look-ahead clear (or a late save 90+ ticks past the
+        // release), which almost never happens in a tight level, so "I let go a bit early" was
+        // never adjusted at all. A release only has to buy a frame and a half and push the crash
+        // further out than letting go now does.
+        if (!down) {
+            lateLine = std::min(lateLine, st(6));
+            lateGain = 6;
+        }
         if (saved <= 0 && !(anyWave && buf.waveV46) && buf.lateCrash > 0 && lateLine > 0 && dbgBestK > 0 && dbgBestRet > 0) {
             int crashAt = dbgBestK + dbgBestRet;
-            if (dbgBestRet >= lateLine && crashAt >= base + st(anyWave ? 16 : 12)) {
+            if (dbgBestRet >= lateLine && crashAt >= base + st(lateGain)) {
                 saved = dbgBestK;
                 landed = dbgBestRet;
                 lateSave = true;
                 if (buf.explain) {
-                    say("late save: nothing clears the {}t look-ahead, +{}t survives {}t and crashes at t{} ({}t later than pressing now, past "
-                        "the {}t late-crash line)", horizon, saved, landed, crashAt, crashAt - base, lateLine);
+                    if (!down) {
+                        say("release late save: letting go now dies in {}t, holding {}t longer lives {}t and crashes at t{} ({}t later, past the "
+                            "{}t late-crash line) - no timing clears the {}t look-ahead", base, saved, landed, crashAt, crashAt - base, lateLine,
+                            horizon);
+                    }
+                    else {
+                        say("late save: nothing clears the {}t look-ahead, +{}t survives {}t and crashes at t{} ({}t later than pressing now, past "
+                            "the {}t late-crash line)", horizon, saved, landed, crashAt, crashAt - base, lateLine);
+                    }
                 }
             }
         }
@@ -4541,39 +4888,32 @@ namespace {
                 }
             }
         }
-        // v2.95: the v2.90 "leave your fragile click alone" rule was the "nothing beats my
-        // click" report. A click that only survives at the exact predicted spot - half a tick
-        // either way it dies - was passed straight to the game whenever the save found for it
-        // was not perfectly robust either, i.e. whenever both were fragile. Passing the click
-        // the prediction already knows dies for real is the worse of the two, so the save is
-        // used and marked fragile. Only when that save also survives at least as long as your
-        // click does; a best-effort save (already bound to die to the next obstacle) is never
-        // swapped in for a click that lives longer.
-        bool fragileNote = false;
         if (fragilePass && !chosenRobust) {
-            if (lateSave || landed < base) {
-                if (buf.explain) {
-                    say("pass {}{}: no delay holds up better than the click you made", down ? "press" : "release", tickTag);
-                }
-                decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
-                buf.appliedInput = down;
-                return false;
-            }
-            fragileNote = true;
+            // v2.90: your click already worked at the exact predicted spot and no delay holds up
+            // better, so leave it alone instead of moving a working click for nothing.
             if (buf.explain) {
-                say("fragile click: your click dies half a tick either way, using the +{}t save (not robust either) instead of passing it", saved);
+                say("pass {}{}: no delay holds up better than the click you made", down ? "press" : "release", tickTag);
             }
+            decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
+            buf.appliedInput = down;
+            return false;
         }
 
         if (buf.avoidMovers) {
             // One extra run of the chosen delay with the moving-object watch on. (Watching
             // in every search run made cube searches hit the time budget.)
+            buf.sawMover = false;
+            buf.moverHits = 0;
+            buf.moverHitsPredicted = 0;
             buf.trackMovers = true;
             simulateOrbs(layer, p1, p2, dual, saved, down, horizon, releaseAfter, horizon, &end);
             buf.trackMovers = false;
         }
+        if (buf.avoidMovers && !buf.sawMover && buf.moverHitsPredicted > 0 && buf.explain) {
+            say("mover: {} moving object(s) in this save, all at their predicted spot - save kept", buf.moverHitsPredicted);
+        }
         if (buf.avoidMovers && buf.sawMover) {
-            say("skip +{}t save: moving objects ahead", saved);
+            say("skip +{}t save: {} moving object(s) not predicted, {} were predicted", saved, buf.moverHits, buf.moverHitsPredicted);
             decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
             buf.appliedInput = down;
             return false;
@@ -4587,10 +4927,18 @@ namespace {
         if (robotPress) {
             releaseAfter = robotUsedHold;  // the path view / drift check show the hold that works
         }
+        if (down) {
+            int kept = keepOrbDelay(layer, p1, p2, dual, saved, horizon, releaseAfter);
+            if (kept <= 0) {
+                decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
+                buf.appliedInput = down;
+                return false;
+            }
+            saved = kept;
+        }
         noteSave(layer, saved);
         say("SAVED {}{} +{}t ({:g}f)  {}->{}  [max {}]{}", down ? "press" : "release", tickTag, saved, saved * TICK, base, landed, maxDelay,
             lateSave ? fmt::format("  (best effort, crash t{})", landed)
-            : fragileNote ? std::string("  (fragile)")
             : robustNote ? std::string("  (robust)")
             : fromMemory ? std::string("  (memory)")
             : cubeStyleWave && marginUsed ? std::string("  +margin")
@@ -4609,7 +4957,7 @@ namespace {
         // A delayed input that was waiting is dropped; the game gets what you're really
         // holding now (otherwise, with the buffer switched off, it never would).
         auto* layer = GameManager::get()->m_playLayer;
-        if (layer && !buf.autoReleased && buf.appliedInput != buf.realInput) {
+        if (layer && !buf.autoReleased && !buf.pickReleased && buf.appliedInput != buf.realInput) {
             sendButton(layer, buf.realInput);
         }
         applyStage();
@@ -4617,6 +4965,159 @@ namespace {
         saveProfile();
         say("F6 -> {}", stageText());
         refreshPanel();
+    }
+
+    // v2.97 survival scan ---------------------------------------------------------------
+    // Three scripted things you can do with the button from right now: keep holding, stay
+    // released, or tap (hold `survival-tap` ticks, let go the same, repeat). Each is run on the
+    // ghost with no early "landed, so it's safe" exit, so the numbers are real survival ticks,
+    // and the one that lives longest is what the game is told to do.
+    bool survivalDriving() {
+        return buf.autoAction != survival_policy::Action::None;
+    }
+
+    int survivalRun(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, survival_policy::Action action, int cap) {
+        buf.simTapEvery = action == survival_policy::Action::Tap ? std::max(2, buf.survivalTap) : 0;
+        buf.simPureSurvival = true;
+        SimEnd end = SimEnd::Ok;
+        bool down = survival_policy::wantsDown(action, 0, std::max(2, buf.survivalTap));
+        int survived = simulate(layer, p1, p2, dual, 0, down, cap, -1, cap, &end);
+        buf.simTapEvery = 0;
+        buf.simPureSurvival = false;
+        return std::min(survived, cap);
+    }
+
+    // The scan costs at most `survival-horizon` ghost ticks: the action the game is already doing
+    // runs first, and every other one stops as soon as it has beaten it.
+    survival_policy::Choice survivalScan(PlayLayer* layer, PlayerObject* p1, bool dual) {
+        using survival_policy::Action;
+        auto* p2 = dual ? layer->m_player2 : nullptr;
+        int horizon = std::max(24, buf.survivalHorizon);
+        int deadline = std::clamp(buf.survivalWindow, 2, horizon);
+        Action current = buf.appliedInput ? Action::Hold : Action::Release;
+        // Only "do I die soon?" matters for the action you are doing, so that run stops right past
+        // the deadline. The others only run when it did die, and stop as soon as they beat it.
+        int cur = survivalRun(layer, p1, p2, dual, current, deadline + 1);
+        if (cur > deadline) {
+            return survival_policy::choose(current, cur, -1, -1, -1, deadline, 0);
+        }
+        int budget = horizon;
+        int hold = current == Action::Hold ? cur : -1;
+        int release = current == Action::Release ? cur : -1;
+        int tap = -1;
+        int best = cur;
+        Action order[] = { Action::Hold, Action::Release, Action::Tap };
+        for (Action a : order) {
+            if (a == current || budget <= 0) {
+                continue;
+            }
+            // v2.97.1: with "may press for you" off the scan can only ever let go, so it never
+            // presses the button on its own
+            if (!buf.survivalPress && a != Action::Release) {
+                continue;
+            }
+            int cap = std::min(horizon, std::min(budget, best + SURVIVAL_MARGIN + 1));
+            if (cap <= 0) {
+                break;
+            }
+            int t = survivalRun(layer, p1, p2, dual, a, cap);
+            budget -= t;
+            if (a == Action::Hold) {
+                hold = t;
+            }
+            else if (a == Action::Release) {
+                release = t;
+            }
+            else {
+                tap = t;
+            }
+            best = std::max(best, t);
+        }
+        auto choice = survival_policy::choose(current, cur, hold, release, tap, deadline, SURVIVAL_MARGIN);
+        // v2.97.2: a hold the scan started is only let go when letting go is itself safe past the
+        // deadline. Handing it back because "nothing beats it" would end the hold after one stride,
+        // which is a click the player never made - exactly what the simulation did not test.
+        if (!choice.takeOver && buf.autoAction == Action::Hold && !buf.realInput) {
+            int rel = survivalRun(layer, p1, p2, dual, Action::Release, deadline + 1);
+            if (rel <= deadline) {
+                choice.action = Action::Hold;
+                choice.ticks = rel;
+                choice.takeOver = true;
+            }
+        }
+        return choice;
+    }
+
+    // Called once per physics step, before the buffer delivers anything. Your own click always
+    // wins: it cancels the pick (see intercept()) and goes through the normal prediction path.
+    void survivalStep(PlayLayer* layer, PlayerObject* p1) {
+        if (!buf.survivalPick || !buf.enabled || buf.simulating || buf.train || !buf.isPlayer1) {
+            return;
+        }
+        if (buf.practiceOnly && !layer->m_isPracticeMode) {
+            return;
+        }
+        if (layer->m_isPlatformer || (layer->m_level && layer->m_level->m_twoPlayerMode)) {
+            return;
+        }
+        // v2.97.3: in ship a press is a held climb and the ship path puts the button back to what
+        // you really hold every step, so the scan stays out of it (unless ship inputs are buffered)
+        if (p1->m_isShip && !buf.shipBuffer) {
+            return;
+        }
+        if (!buf.queue.empty() || p1->m_isDead) {
+            return;
+        }
+        bool dual = layer->m_gameState.m_isDualMode && layer->m_player2;
+        if (--buf.sinceScan <= 0) {
+            buf.sinceScan = std::max(12, buf.survivalStride);
+            auto start = std::chrono::steady_clock::now();
+            auto choice = survivalScan(layer, p1, dual);
+            // a scan that costs more than a click's budget is done less often from now on
+            auto cost = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            if (cost > buf.budgetMs) {
+                buf.sinceScan = std::min(buf.sinceScan * 2, std::max(12, buf.survivalStride) * 8);
+            }
+            if (choice.takeOver) {
+                if (buf.explain || buf.deathLog) {
+                    say("survival: {} -> {} ({}t)", survival_policy::name(buf.autoAction), survival_policy::name(choice.action),
+                        choice.ticks);
+                }
+                if (choice.action == survival_policy::Action::Release) {
+                    // v2.97.3: letting go is handed to the game like wave auto-release does it. The
+                    // button is released once and stays released - nothing is driven, nothing is
+                    // re-pressed, and your own release afterwards is swallowed. Driving it instead
+                    // meant handing control back one scan later, and that hand-back pressed the
+                    // button again for a player who was still physically holding: a click they never
+                    // made.
+                    buf.autoAction = survival_policy::Action::None;
+                    if (buf.appliedInput) {
+                        buf.pickReleased = true;
+                        buf.autoDash = false;
+                        sendButton(layer, false);
+                    }
+                }
+                else {
+                    if (choice.action != buf.autoAction) {
+                        buf.autoActionTicks = 0;
+                    }
+                    buf.pickReleased = false;
+                    buf.autoAction = choice.action;
+                }
+            }
+            else {
+                // nothing imminent: follow what you're really holding again
+                buf.autoAction = survival_policy::Action::None;
+            }
+        }
+        if (buf.autoAction == survival_policy::Action::None) {
+            return;
+        }
+        bool want = survival_policy::wantsDown(buf.autoAction, buf.autoActionTicks, std::max(1, buf.survivalTap));
+        ++buf.autoActionTicks;
+        if (want != buf.appliedInput) {
+            sendButton(layer, want);
+        }
     }
 
     // v2.4 wave auto-release (practice mode only): while you hold in wave, check every
@@ -4628,6 +5129,11 @@ namespace {
             return;
         }
         if (!layer->m_isPracticeMode && !buf.autoNormalRuns) {
+            // v3.0: silently doing nothing here is why auto-release looked broken in a normal run.
+            if (!buf.autoReleaseToldNormal) {
+                buf.autoReleaseToldNormal = true;
+                say("auto release is practice-only: turn on \"Auto-release in normal runs\" to use it here");
+            }
             return;
         }
         if (!buf.queue.empty() || !buf.realInput || !buf.appliedInput || !buf.isPlayer1 || !buf.ghost1) {
@@ -4648,11 +5154,18 @@ namespace {
 
         int window = st(std::clamp(buf.autoWindow, 2, 24));
         buf.sawMover = false;
-        buf.skipPress = true;
         buf.orbClick = buf.assumeOrbs;
         SimEnd end;
+        // v3.0: "holding" is simulated both ways - pressing now and staying pressed, and
+        // continuing the hold you are already in - and the longer of the two is used. The old
+        // single run relied on the ghost inheriting your held button; when it does not, the
+        // "hold" run was really a released run, so holding never looked dangerous and
+        // auto-release never fired.
         int hold = simulate(layer, p1, p2, dual, 0, true, window, -1, window, &end);
+        buf.skipPress = true;
+        int keep = simulate(layer, p1, p2, dual, 0, true, window, -1, window, &end);
         buf.skipPress = false;
+        hold = std::max(hold, keep);
         if (hold >= window || buf.ghostHitPortal) {
             return;
         }
@@ -4666,6 +5179,12 @@ namespace {
         int release = simulateOrbs(layer, p1, p2, dual, 0, false, horizon, -1, horizon, &end);
         buf.trackMovers = false;
         if (release < horizon && release < hold + st(10)) {
+            // v3.0: say it once, so "auto release does nothing" can be told apart from "it
+            // decided letting go was not better".
+            if (buf.explain && !buf.autoReleaseToldWeak) {
+                buf.autoReleaseToldWeak = true;
+                say("auto release: letting go lives {}t, holding dies in {}t - not a clear enough gain to let go for you", release, hold);
+            }
             return;
         }
         if (buf.avoidMovers && buf.sawMover) {
@@ -4690,7 +5209,7 @@ namespace {
         if (!buf.shipBuffer && (player->m_isShip || (dual && layer->m_player2->m_isShip))) {
             resetPending();
             buf.autoReleased = false;
-            if (buf.appliedInput != buf.realInput) {
+            if (buf.appliedInput != buf.realInput && !survivalDriving() && !buf.pickReleased) {
                 sendButton(layer, buf.realInput);
             }
             return;
@@ -4702,10 +5221,12 @@ namespace {
         }
 
         if (buf.queue.empty()) {
-            if (buf.appliedInput != buf.realInput && !buf.autoReleased) {
+            if (buf.appliedInput != buf.realInput && !buf.autoReleased && !survivalDriving() && !buf.pickReleased) {
                 sendButton(layer, buf.realInput);
             }
-            tryAutoRelease(layer, player);
+            if (!survivalDriving()) {
+                tryAutoRelease(layer, player);
+            }
             sweepGhostLayer();
             return;
         }
@@ -4884,6 +5405,7 @@ private:
         mod->setSettingValue<bool>("wave-safety-margin", which != 2);
         mod->setSettingValue<bool>("more-time-death-spots", which != 0);
         mod->setSettingValue<bool>("low-latency", false);
+        mod->setSettingValue<bool>("predict-moving-objects", true);
         if (which == 2) {
             mod->setSettingValue<bool>("ship-buffer", true);
             mod->setSettingValue<bool>("performance-mode", false);
@@ -5107,6 +5629,11 @@ $on_mod(Loaded) {
         }
         Mod::get()->setSavedValue("orb-window-v282", true);
     }
+    // v3.9: enable moving-object & all-19-easing prediction by default once for existing installs.
+    if (!Mod::get()->getSavedValue<bool>("predict-movers-v390", false)) {
+        Mod::get()->setSettingValue<bool>("predict-moving-objects", true);
+        Mod::get()->setSavedValue("predict-movers-v390", true);
+    }
     readSettings();
     applyStage();
     if (buf.console) {
@@ -5121,7 +5648,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v2.95 loaded. F3 opens the menu, F6 cycles the stage, F10 shows the path");
+    say("v3.9 loaded (GD 2.2091 / Geode 6.1). All 19 easing styles at any move time, orbs first, F3 x4 menu, hold Tab bypass");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -5162,9 +5689,28 @@ class $modify(BufPlayLayer, PlayLayer) {
             return;
         }
         resetPending();
+        // v2.96.2: dying while holding a click used to leave a button down. A press the buffer had
+        // already delivered stays down in the game when the release that was queued behind it is
+        // dropped here, and `realInput` used to keep saying "still holding", which re-pressed the
+        // button by itself on the next body. Both are cleared now: the game is told the button is
+        // up on the next live step, and nothing is considered held.
+        buf.attemptReset = true;
+        buf.autoAction = survival_policy::Action::None;
+        buf.pickReleased = false;
+        buf.sinceScan = 0;
+        buf.realInput = false;
         buf.appliedInput = false;
         buf.autoReleased = false;
+        buf.autoDash = false;
+        buf.autoReleaseToldNormal = false;
+        buf.autoReleaseToldWeak = false;
         buf.rapid = 0;
+        buf.sinceInput = 999;
+        // v2.96.1: a held bypass never outlives the attempt. Holding Tab through a death used
+        // to leave the next attempt with the buffer switched off; the new attempt now always
+        // starts on the stage it says it is on, and Tab has to be pressed again.
+        buf.bypass.reset();
+        applyStage();
         forgetPress();
         memoryDeath();
         benchFinish();
@@ -5173,16 +5719,33 @@ class $modify(BufPlayLayer, PlayLayer) {
         finishDrift(" (died)");
     }
 
+    // v2.95: GD 2.209 removed the replay path from PlayLayer, so init() is (level, dontCreateObjects).
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         if (!PlayLayer::init(level, dontCreateObjects)) {
             return false;
         }
         dropGhosts();
+        // v2.96.1: every attempt starts with the buffer as the stage says - a Tab that was
+        // being held on the last attempt is not carried over (it has to be pressed again).
+        buf.bypass.reset();
+        // v2.96.2: brand new player objects, nothing of the last attempt is still held
+        buf.attemptReset = false;
+        buf.pickReleased = false;
+        buf.autoAction = survival_policy::Action::None;
+        buf.sinceScan = 0;
+        buf.realInput = false;
+        buf.appliedInput = false;
+        buf.held1 = buf.held2 = false;
         readSettings();
         applyStage();
         exportLines.clear();
         logClock = 0;
         loadMemory(level);
+        buf.orbsHeld = 0;  // v3.6: this level's count of clicks held onto an orb
+        // v3.8: say what the orb rules will do on this level, so an off switch is never silent.
+        say("orbs: align {}, timing {}, assume hit {}, window {}t{} | an orb press is decided before any other rule", buf.orbAlign ? "on" : "OFF",
+            buf.orbTiming ? "on" : "OFF", buf.assumeOrbs ? "on" : "off", buf.orbWindow,
+            buf.orbAlign && buf.orbTiming ? "" : " - turn \"Orb alignment\" and \"Orb timing\" on in the mod settings");
         if (statsKey != memoryKey) {
             statsKey = memoryKey;
             sessionStats = {};
@@ -5269,7 +5832,7 @@ class $modify(BufPlayLayer, PlayLayer) {
             buf.panelLines.push_back(line);
         }
 
-        auto* hint = CCLabelBMFont::create("F6 stage  F3 menu  F8 copy log  F9 console  F10 path  F11 forget", "chatFont.fnt");
+        auto* hint = CCLabelBMFont::create("F6 stage  F3 x4 menu  F8 copy log  F9 console  F10 path  F11 forget", "chatFont.fnt");
         hint->setScale(0.45f);
         hint->setColor({ 160, 190, 255 });
         hint->setAnchorPoint({ 0.5f, 0.5f });
@@ -5303,6 +5866,7 @@ class $modify(BufPlayLayer, PlayLayer) {
 
         buf.realInput = false;
         buf.appliedInput = false;
+        buf.held1 = buf.held2 = false;
         buf.isPlayer1 = true;
         buf.sinceInput = 999;
         buf.rapid = 0;
@@ -5341,10 +5905,15 @@ class $modify(BufPlayLayer, PlayLayer) {
         buf.autoReleased = false;
         watched.clear();
         movingNow.clear();
+        movingRecent.clear();
         movers.clear();
+        placedMovers.clear();
         activeMoveCmds.clear();
         activeRotateCmds.clear();
+        liveMoveCmds.clear();
+        liveRotateCmds.clear();
         lastWatchedTick = -1;
+        lastNativeSyncTick = -1;
         drift.active = false;
         PlayLayer::resetLevel();
     }
@@ -5452,6 +6021,32 @@ class $modify(BufPlayerObject, PlayerObject) {
         if (layer && this == layer->m_player1) {
             ++tickCount;
             ++logClock;
+            // v2.96: the bypass key is read from the OS every step, so a key-up lost while
+            // the game was out of focus still brings the buffer straight back.
+            pollBypass();
+            // v2.96.2: first live step of the body that replaced a dead one (a checkpoint respawn
+            // in practice mode keeps the same PlayLayer, so init() never ran for it). Nothing may
+            // still be held: no queued input, no phantom press, and if the buffer had delivered a
+            // press whose release died with the attempt, the button is released in the game.
+            if (buf.attemptReset && !this->m_isDead) {
+                buf.attemptReset = false;
+                resetPending();
+                buf.autoAction = survival_policy::Action::None;
+                buf.pickReleased = false;
+                buf.sinceScan = 0;
+                buf.realInput = false;
+                buf.appliedInput = false;
+                buf.held1 = buf.held2 = false;
+                buf.autoReleased = false;
+                buf.autoDash = false;
+                buf.rapid = 0;
+                buf.sinceInput = 999;
+                // v2.96.3: always start the new body with the button up. In wave the game keeps
+                // its own hold alive across a respawn (and a press made during the death
+                // animation does too), so a stale hold is released here whether or not the
+                // buffer thinks it delivered one.
+                sendButton(layer, false);
+            }
             if (buf.enabled) {
                 buf.usedThisAttempt = true;
             }
@@ -5470,6 +6065,8 @@ class $modify(BufPlayerObject, PlayerObject) {
             driftStep(this);
             memoryTick();
             if (buf.enabled) {
+                // v2.97: hold / release / tap - whichever of them lives longest from here
+                survivalStep(layer, this);
                 deliverPending(layer, this);
                 livePath(layer, this);
             }
@@ -5627,14 +6224,27 @@ class $modify(BufPlayerObject, PlayerObject) {
 class $modify(BufKeyboard, CCKeyboardDispatcher) {
     bool dispatchKeyboardMSG(enumKeyCodes key, bool isKeyDown, bool isKeyRepeat, double timestamp) {
         auto* layer = GameManager::get()->m_playLayer;
-        // v2.85: the menu opens with plain F3 (it used to need Alt+F10). F10 stays the
-        // path-view toggle, so the two never collide.
-        if (menu_shortcut::shouldOpen(key == KEY_F3, isKeyDown, isKeyRepeat, layer != nullptr)) {
+        // v2.96: four quick F3 taps open the menu (v2.85-v2.95 opened it on one press). One
+        // press now does nothing, so a stray F3 while playing can't pause the level.
+        bool opened = false;
+        buf.menuTaps.feed(key == KEY_F3, isKeyDown, isKeyRepeat, layer != nullptr,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(), opened);
+        if (opened) {
+            releaseBypassForMenu();
             if (!layer->m_isPaused) {
                 layer->pauseGame(true);
             }
             BufferMenu::open();
             return true;
+        }
+        if (!isKeyRepeat && static_cast<int>(key) == BYPASS_VK) {
+            // v2.96: hold Tab to step out of the buffer's way, let go to get it back. Only in
+            // a level, and the event is still passed on so nothing else that listens loses its
+            // key state.
+            if (layer && !layer->m_isPaused) {
+                setBypass(isKeyDown);
+            }
+            return CCKeyboardDispatcher::dispatchKeyboardMSG(key, isKeyDown, isKeyRepeat, timestamp);
         }
         if (isKeyDown && !isKeyRepeat && layer) {
             int k = static_cast<int>(key);
@@ -5792,7 +6402,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 auto& list = *objects;
                 for (int i = 0; i < objectCount; ++i) {
                     auto* object = list[i];
-                    if (object && hasType(COLLIDING_TYPES, object)) {
+                    if (object && hasType(MOVER_TYPES, object)) {
                         watchObject(object);
                     }
                 }
@@ -5888,7 +6498,8 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
 
         // Fast-moving objects that started in another 100x100 section aren't in `*objects`
         // when `placeMovers` moves them into the ghost's path; include any that are now near
-        // the ghost so cross-section fast movers are collision-checked on every step.
+        // the ghost so cross-section fast movers (hazards, blocks, orbs, pads, portals) are
+        // collision-checked on every step.
         if (buf.predictMovers && !movers.empty()) {
             CCPoint gp = player->getPosition();
             for (auto const& m : movers) {
@@ -5901,7 +6512,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 }
                 auto type = static_cast<unsigned>(object->m_objectType);
                 uint64_t bit = type < 64 ? (1ull << type) : 0;
-                if (!(COLLIDING_TYPES & bit)) {
+                if (!(keep & bit)) {
                     continue;
                 }
                 if (buf.haveRealRect && (bit & HAZARD_TYPES)) {
@@ -5918,7 +6529,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 }
                 if (std::find(relevant.begin(), relevant.end(), object) == relevant.end()) {
                     relevant.push_back(object);
-                    if (buf.trackMovers) {
+                    if (buf.trackMovers && (COLLIDING_TYPES & bit)) {
                         watchObject(object);
                     }
                 }

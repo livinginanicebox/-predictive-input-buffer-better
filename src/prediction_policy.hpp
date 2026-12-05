@@ -19,6 +19,13 @@ namespace prediction_policy {
         return target && target == used;
     }
 
+    // v2.98: an orb counts as this press's click only when it fires at the press itself (a couple
+    // of ticks of slack). A ghost that is still holding when it reaches a ring later activates it
+    // then - that is not a click, and treating it as one hid every early orb press.
+    constexpr bool orbFiresAtPress(int usedTick, int pressTick, int slack) {
+        return usedTick >= 0 && usedTick <= pressTick + slack;
+    }
+
     constexpr bool betterOrbFallback(bool enabled, bool sameTarget, int survival, int bestSurvival) {
         return enabled && sameTarget && survival > bestSurvival;
     }
@@ -391,6 +398,10 @@ namespace prediction_policy {
         bool lockPlayerY = false;
         double moveModX = 1.0;
         double moveModY = 1.0;
+        bool hasAppliedOffset = false;
+        double appliedDx = 0.0;
+        double appliedDy = 0.0;
+        bool skipFirstStep = false;
     };
 
     struct EasedRotateCmd {
@@ -405,7 +416,58 @@ namespace prediction_policy {
         double centerX = 0.0;
         double centerY = 0.0;
         bool hasCenterPoint = false;
+        bool hasAppliedDeg = false;
+        double appliedDeg = 0.0;
+        bool skipFirstStep = false;
     };
+
+    constexpr void evalMoveCmd(
+        EasedMoveCmd const& cmd,
+        int steps,
+        double stepDt,
+        double playerDx,
+        double playerDy,
+        double& outDx,
+        double& outDy
+    ) {
+        int effSteps = cmd.skipFirstStep ? std::max(0, steps - 1) : steps;
+        double activeFrac = cmd.duration > 1e-6
+            ? std::clamp((cmd.duration - cmd.elapsed) / std::max(1e-9, steps * stepDt), 0.0, 1.0)
+            : 0.0;
+        if (cmd.hasAppliedOffset) {
+            if (effSteps <= 0) {
+                outDx = cmd.lockPlayerX ? (playerDx * cmd.moveModX * activeFrac) : 0.0;
+                outDy = cmd.lockPlayerY ? (playerDy * cmd.moveModY * activeFrac) : 0.0;
+                return;
+            }
+            double t1 = cmd.duration > 1e-6 ? std::clamp((cmd.elapsed + effSteps * stepDt) / cmd.duration, 0.0, 1.0) : 1.0;
+            double p1 = easedProgress(t1, cmd.easingType, cmd.easingRate);
+            outDx = cmd.lockPlayerX ? (playerDx * cmd.moveModX * activeFrac) : (cmd.dx * p1 - cmd.appliedDx);
+            outDy = cmd.lockPlayerY ? (playerDy * cmd.moveModY * activeFrac) : (cmd.dy * p1 - cmd.appliedDy);
+            return;
+        }
+        double dp = easedDelta(cmd.elapsed, cmd.duration, stepDt, effSteps, cmd.easingType, cmd.easingRate);
+        outDx = cmd.lockPlayerX ? (playerDx * cmd.moveModX * activeFrac) : (cmd.dx * dp);
+        outDy = cmd.lockPlayerY ? (playerDy * cmd.moveModY * activeFrac) : (cmd.dy * dp);
+    }
+
+    constexpr double evalRotateCmdDeg(
+        EasedRotateCmd const& cmd,
+        int steps,
+        double stepDt
+    ) {
+        int effSteps = cmd.skipFirstStep ? std::max(0, steps - 1) : steps;
+        if (cmd.hasAppliedDeg) {
+            if (effSteps <= 0) {
+                return 0.0;
+            }
+            double t1 = cmd.duration > 1e-6 ? std::clamp((cmd.elapsed + effSteps * stepDt) / cmd.duration, 0.0, 1.0) : 1.0;
+            double p1 = easedProgress(t1, cmd.easingType, cmd.easingRate);
+            return cmd.offsetDeg * p1 - cmd.appliedDeg;
+        }
+        double dp = easedDelta(cmd.elapsed, cmd.duration, stepDt, effSteps, cmd.easingType, cmd.easingRate);
+        return cmd.offsetDeg * dp;
+    }
 
     struct MoverSample {
         double x = 0.0;
@@ -708,23 +770,16 @@ namespace prediction_policy {
             double ry = m.rotY;
 
             if (m.hasRotateCmd) {
-                double dp = easedDelta(
-                    m.rotateCmd.elapsed,
-                    m.rotateCmd.duration,
-                    stepDt,
-                    steps,
-                    m.rotateCmd.easingType,
-                    m.rotateCmd.easingRate
-                );
-                double dDeg = m.rotateCmd.offsetDeg * dp;
+                double dDeg = evalRotateCmdDeg(m.rotateCmd, steps, stepDt);
                 if (m.rotateCmd.hasCenterPoint) {
                     double cdx = 0.0;
                     double cdy = 0.0;
                     for (int i = 0; i < m.centerMoveCmdCount; ++i) {
-                        auto const& ccmd = m.centerMoveCmds[i];
-                        double cdp = easedDelta(ccmd.elapsed, ccmd.duration, stepDt, steps, ccmd.easingType, ccmd.easingRate);
-                        cdx += ccmd.lockPlayerX ? (playerDx * ccmd.moveModX) : (ccmd.dx * cdp);
-                        cdy += ccmd.lockPlayerY ? (playerDy * ccmd.moveModY) : (ccmd.dy * cdp);
+                        double cmdDx = 0.0;
+                        double cmdDy = 0.0;
+                        evalMoveCmd(m.centerMoveCmds[i], steps, stepDt, playerDx, playerDy, cmdDx, cmdDy);
+                        cdx += cmdDx;
+                        cdy += cmdDy;
                     }
                     double relX = px - m.rotateCmd.centerX;
                     double relY = py - m.rotateCmd.centerY;
@@ -741,10 +796,11 @@ namespace prediction_policy {
             }
 
             for (int i = 0; i < m.moveCmdCount; ++i) {
-                auto const& cmd = m.moveCmds[i];
-                double dp = easedDelta(cmd.elapsed, cmd.duration, stepDt, steps, cmd.easingType, cmd.easingRate);
-                px += cmd.lockPlayerX ? (playerDx * cmd.moveModX) : (cmd.dx * dp);
-                py += cmd.lockPlayerY ? (playerDy * cmd.moveModY) : (cmd.dy * dp);
+                double cmdDx = 0.0;
+                double cmdDy = 0.0;
+                evalMoveCmd(m.moveCmds[i], steps, stepDt, playerDx, playerDy, cmdDx, cmdDy);
+                px += cmdDx;
+                py += cmdDy;
             }
 
             if (!m.hasRotateCmd && m.vrot != 0.0) {

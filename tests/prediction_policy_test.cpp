@@ -388,6 +388,46 @@ int main2() {
         assert(near(end.x, 100.0, 1e-3) && near(end.y, 0.0, 1e-3));
     }
 
+    // 6d. Live GroupCommandObject2 state (`hasAppliedOffset` / `hasAppliedDeg` / `skipFirstStep`)
+    //     across all 19 easing styles and any move duration (0.05s short snap to 5.0s long drift),
+    //     guaranteeing zero endpoint drift even when `appliedDx` had float rounding.
+    for (int style = 0; style <= 18; ++style) {
+        for (double duration : { 0.05, 0.5, 1.5, 5.0 }) {
+            double dist = 300.0;
+            double dt = 1.0 / 240.0;
+            int totalSteps = std::max(1, static_cast<int>(std::lround(duration / dt)));
+            int midStep = totalSteps / 2;
+            double elapsed = midStep * dt;
+            // Simulate float rounding in GroupCommandObject2::m_currentXOffset
+            double appliedDx = static_cast<double>(static_cast<float>(dist * easedProgress(elapsed / duration, style, 2.0)));
+            MoverState st {};
+            st.x = 100.0 + appliedDx;
+            st.y = 50.0;
+            EasedMoveCmd cmd {};
+            cmd.groupID = 1;
+            cmd.dx = dist;
+            cmd.dy = 0.0;
+            cmd.duration = duration;
+            cmd.elapsed = elapsed;
+            cmd.easingType = style;
+            cmd.easingRate = 2.0;
+            cmd.hasAppliedOffset = true;
+            cmd.appliedDx = appliedDx;
+            cmd.appliedDy = 0.0;
+            st.moveCmds[0] = cmd;
+            st.moveCmdCount = 1;
+
+            // At the end of the move, the object lands at 100.0 + dist with zero drift!
+            auto endPose = stepMoverState(st, totalSteps - midStep + 5, dt);
+            assert(near(endPose.x, 100.0 + dist, 1e-6));
+
+            // With skipFirstStep (m_alreadyUpdated), step 1 does not advance elapsed yet.
+            st.moveCmds[0].skipFirstStep = true;
+            auto step1 = stepMoverState(st, 1, dt);
+            assert(near(step1.x, st.x, 1e-6));
+        }
+    }
+
     // 7. Fast-mover reachability and anti-tunneling sweep check.
     assert(!moverInReach(500.0, 2000.0, 500.0, 1900.0, 500.0, 100.0)); // far above and staying above
     assert(moverInReach(500.0, 2000.0, 500.0, -200.0, 500.0, 100.0));  // starting 1900u above, dropping fast through player
@@ -395,6 +435,17 @@ int main2() {
     assert(needsSweepCheck(500.0, 220.0, 500.0, 20.0, 500.0, 105.0));
     double alpha = closestSweepFraction(500.0, 220.0, 500.0, 20.0, 500.0, 105.0);
     assert(near(220.0 + alpha * (20.0 - 220.0), 105.0));
+
+    // 8. v2.98: an orb is only this press's click when it fires at the press.
+    {
+        using prediction_policy::orbFiresAtPress;
+        assert(orbFiresAtPress(0, 0, 4));     // fired by the press itself
+        assert(orbFiresAtPress(1, 0, 4));
+        assert(orbFiresAtPress(12, 8, 4));    // press delayed to tick 8
+        assert(!orbFiresAtPress(20, 0, 4));   // the held ghost ran into the ring later: not a click
+        assert(!orbFiresAtPress(30, 8, 4));
+        assert(!orbFiresAtPress(-1, 0, 4));   // never used
+    }
 
     return 0;
 }
