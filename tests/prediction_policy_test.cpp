@@ -345,6 +345,49 @@ int main2() {
         assert(std::hypot(stepMoverState(st, 40).x, stepMoverState(st, 40).y) > 100.0);
     }
 
+    // 6b. THE command path: every easing style, every rate, at any point of the move.
+    //     This is what a real move / rotate trigger produces, and it has to be exact for the
+    //     whole duration - not just the first few ticks (that was the v2.75 limit).
+    for (int style = 0; style <= 18; ++style) {
+        for (double rate : { 0.5, 1.0, 2.0, 3.0 }) {
+            double duration = 0.35;
+            double dist = 400.0;
+            double dt = 1.0 / 240.0;
+            int N = static_cast<int>(std::lround(duration / dt));
+            for (int start = 0; start + 30 <= N; start += 11) {
+                MoverSample sample {};
+                sample.x = dist * easedProgress(static_cast<double>(start) / N, style, rate);
+                MoverState st = buildMoverState(sample);
+                st.moveCmds[0] = EasedMoveCmd { 1, dist, 0.0, duration, start * dt, style, rate };
+                st.moveCmdCount = 1;
+                for (int k = 1; k <= 30; ++k) {
+                    double want = dist * easedProgress(static_cast<double>(start + k) / N, style, rate);
+                    assert(near(stepMoverState(st, k, dt).x, want, 1e-6));
+                }
+            }
+        }
+    }
+
+    // 6c. A rotate command turns an object around its center at every style, and clamps at
+    //     the end of its duration instead of carrying on.
+    for (int style = 0; style <= 18; ++style) {
+        MoverState st {};
+        st.x = 200.0;
+        st.y = 100.0;
+        st.hasRotateCmd = true;
+        st.rotateCmd = EasedRotateCmd { 1, 0, 90.0, 1.0, 0.0, style, 2.0, false, 100.0, 100.0, true };
+        double dt = 1.0 / 240.0;
+        // at t = 1 the object has to be exactly 90 degrees around the center, whatever the
+        // style, and it has to stay there afterwards
+        for (int k : { 240, 241, 600 }) {
+            auto p = stepMoverState(st, k, dt);
+            assert(near(std::hypot(p.x - 100.0, p.y - 100.0), 100.0, 1e-3));
+        }
+        // a quarter turn clockwise from (200, 100) around (100, 100) is (100, 0)
+        auto end = stepMoverState(st, 240, dt);
+        assert(near(end.x, 100.0, 1e-3) && near(end.y, 0.0, 1e-3));
+    }
+
     // 7. Fast-mover reachability and anti-tunneling sweep check.
     assert(!moverInReach(500.0, 2000.0, 500.0, 1900.0, 500.0, 100.0)); // far above and staying above
     assert(moverInReach(500.0, 2000.0, 500.0, -200.0, 500.0, 100.0));  // starting 1900u above, dropping fast through player
