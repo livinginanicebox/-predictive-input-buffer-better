@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2081"
 	},
-	"version": "v2.95.0",
+	"version": "v2.96.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -216,7 +216,7 @@
 		"predict-moving-objects": {
 			"type": "bool",
 			"name": "Predict moving objects (experimental)",
-			"description": "Spikes, saws and blocks near your path that are moving right now (move / rotate triggers) are moved along their current motion during predictions: straight lines, curved / circular paths and spinning, so saves account for where they will be. Easing (speeding up / slowing down) isn't predicted. Turn 'Don't buffer near moving objects' off when using this.",
+			"description": "Spikes, saws and blocks near your path that are moving right now (move / rotate triggers) are moved along their motion during predictions: straight lines, curved / circular paths, spinning, fast cross-section movers, and all 18 easing styles (Ease In / Out / InOut, Sine, Exponential, Back, Bounce, Elastic), so saves account for where they will be. Turn 'Don't buffer near moving objects' off when using this.",
 			"default": false
 		},
 		"robust-saves": {
