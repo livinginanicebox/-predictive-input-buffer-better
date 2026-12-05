@@ -25,6 +25,7 @@
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
 #include <Geode/modify/EffectGameObject.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/GJEffectManager.hpp>
 #include <Geode/modify/GameObject.hpp>
 #include <Geode/modify/HardStreak.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
@@ -326,6 +327,8 @@ namespace {
         std::unordered_set<GameObject*> simUsed;
         wave_rescue_policy::GravityPortalTracker<GameObject> gravityPortals;
         std::vector<ObjSnapshot> snapshots;
+        bool collisionCheckedStep = false;
+        CCPoint simStartP1 {};
     } buf;
 
     std::string stageText();
@@ -356,16 +359,47 @@ namespace {
         double x;
         double y;
         int movedTick;
-        double vx = 0.0;  // v2.27: movement per physics step while it's moving
+        double vx = 0.0;   // v2.27: movement per physics step while it's moving
         double vy = 0.0;
         double pvx = 0.0;  // v2.68: the step before (curved paths: how the direction turns)
         double pvy = 0.0;
+        double ppvx = 0.0; // 2 steps before (jerk / exponential / bounce / back easing)
+        double ppvy = 0.0;
         double rot = 0.0;  // v2.68: rotation, and how much it turns per step
         double vrot = 0.0;
+        double pvrot = 0.0;
+        int movedSteps = 0;
+        bool hasPivot = false;
+        double pivotX = 0.0;
+        double pivotY = 0.0;
+        double pivotStepDeg = 0.0;
+        double prevPivotStepDeg = 0.0;
+        int pivotTick = -120;
     };
     constexpr int MOVER_TICKS = 120;
     constexpr size_t WATCH_LIMIT = 4096;
     std::unordered_map<GameObject*, Watched> watched;
+
+    struct ActiveMoveCommand {
+        prediction_policy::EasedMoveCmd cmd;
+        int uniqueID = 0;
+        int controlID = 0;
+        int createdTick = 0;
+        int touchedTick = 0;
+    };
+
+    struct ActiveRotateCommand {
+        prediction_policy::EasedRotateCmd cmd;
+        GameObject* centerObj = nullptr;
+        int uniqueID = 0;
+        int controlID = 0;
+        int createdTick = 0;
+        int touchedTick = 0;
+    };
+
+    std::vector<ActiveMoveCommand> activeMoveCmds;
+    std::vector<ActiveRotateCommand> activeRotateCmds;
+    int lastWatchedTick = -1;
 
     // v2.4 drift check: the recorded ghost run for your last input and how far you strayed.
     struct Drift {
@@ -683,6 +717,9 @@ namespace {
         buf.autoReleased = false;
         buf.recordPath = nullptr;
         watched.clear();
+        activeMoveCmds.clear();
+        activeRotateCmds.clear();
+        lastWatchedTick = -1;
         drift.active = false;
         resetPending();
     }
@@ -994,65 +1031,469 @@ namespace {
     // whole watch list for them.
     std::vector<GameObject*> movingNow;
 
+    void touchObjectGroups(GameObject* object) {
+        if (!object || !object->m_groups || object->m_groupCount <= 0) {
+            return;
+        }
+        int count = std::min<int>(object->m_groupCount, 10);
+        for (int i = 0; i < count; ++i) {
+            int gid = (*object->m_groups)[i];
+            if (gid <= 0) {
+                continue;
+            }
+            for (auto& mc : activeMoveCmds) {
+                if (mc.cmd.groupID == gid) {
+                    mc.touchedTick = tickCount;
+                }
+            }
+            for (auto& rc : activeRotateCmds) {
+                if (rc.cmd.targetGroupID == gid) {
+                    rc.touchedTick = tickCount;
+                }
+            }
+        }
+    }
+
+    void watchGroupObjects(GJBaseGameLayer* layer, int groupID, double endDx, double endDy) {
+        if (!layer || groupID <= 0 || groupID >= 10000 || (!buf.avoidMovers && !buf.predictMovers)) {
+            return;
+        }
+        auto* p1 = layer->m_player1;
+        if (!p1) {
+            return;
+        }
+        auto* group = layer->getGroup(groupID);
+        if (!group) {
+            return;
+        }
+        CCPoint pos = p1->getPosition();
+        double px = pos.x;
+        double py = pos.y;
+        unsigned count = group->count();
+        for (unsigned i = 0; i < count; ++i) {
+            auto* obj = static_cast<GameObject*>(group->objectAtIndex(i));
+            if (!obj || !hasType(COLLIDING_TYPES, obj)) {
+                continue;
+            }
+            double ox = obj->m_positionX;
+            double oy = obj->m_positionY;
+            if (!prediction_policy::moverInReach(ox, oy, ox + endDx, oy + endDy, px, py)) {
+                continue;
+            }
+            if (watched.size() < WATCH_LIMIT) {
+                auto [it, added] = watched.try_emplace(obj, Watched { ox, oy, -MOVER_TICKS });
+                if (added) {
+                    it->second.rot = obj->getRotation();
+                }
+            }
+        }
+    }
+
+    void onMoveCommandCreated(
+        CCPoint pt, int groupID, float duration, int easingType, float easingRate,
+        bool lockPlayerX, bool lockPlayerY, bool lockCameraX, bool lockCameraY,
+        float moveModX, float moveModY, int uniqueID, int controlID
+    ) {
+        if (lockCameraX || lockCameraY || groupID <= 0 || groupID >= 10000) {
+            return;
+        }
+        auto* layer = GameManager::get()->m_playLayer;
+        if (!layer) {
+            return;
+        }
+        if (duration <= 0.f) {
+            if (auto* group = layer->getGroup(groupID)) {
+                unsigned count = group->count();
+                for (unsigned i = 0; i < count; ++i) {
+                    auto* obj = static_cast<GameObject*>(group->objectAtIndex(i));
+                    if (auto it = watched.find(obj); it != watched.end()) {
+                        it->second.x = obj->m_positionX;
+                        it->second.y = obj->m_positionY;
+                    }
+                }
+            }
+            return;
+        }
+        if (pt.x == 0.f && pt.y == 0.f && !lockPlayerX && !lockPlayerY) {
+            return;
+        }
+        if (activeMoveCmds.size() >= 256) {
+            activeMoveCmds.erase(activeMoveCmds.begin());
+        }
+        ActiveMoveCommand mc {};
+        mc.cmd.groupID = groupID;
+        mc.cmd.dx = pt.x;
+        mc.cmd.dy = pt.y;
+        mc.cmd.duration = duration;
+        mc.cmd.elapsed = 0.0;
+        mc.cmd.easingType = easingType;
+        mc.cmd.easingRate = easingRate > 0.f ? easingRate : 2.f;
+        mc.cmd.lockPlayerX = lockPlayerX;
+        mc.cmd.lockPlayerY = lockPlayerY;
+        mc.cmd.moveModX = moveModX != 0.f ? moveModX : 1.f;
+        mc.cmd.moveModY = moveModY != 0.f ? moveModY : 1.f;
+        mc.uniqueID = uniqueID;
+        mc.controlID = controlID;
+        mc.createdTick = tickCount;
+        mc.touchedTick = tickCount;
+        activeMoveCmds.push_back(mc);
+        watchGroupObjects(layer, groupID, pt.x, pt.y);
+    }
+
+    void onRotateCommandCreated(
+        float offset, float duration, int targetID, int centerID,
+        int easingType, float easingRate, bool lockRotation,
+        bool player1, bool player2, int uniqueID, int controlID
+    ) {
+        if (player1 || player2 || targetID <= 0 || targetID >= 10000 || duration <= 0.f || std::abs(offset) <= 1e-4f) {
+            return;
+        }
+        auto* layer = GameManager::get()->m_playLayer;
+        if (!layer) {
+            return;
+        }
+        if (activeRotateCmds.size() >= 128) {
+            activeRotateCmds.erase(activeRotateCmds.begin());
+        }
+        GameObject* centerObj = centerID > 0 ? layer->tryGetMainObject(centerID) : nullptr;
+        if (!centerObj && centerID > 0) {
+            centerObj = layer->getSingleGroupObject(centerID);
+        }
+        ActiveRotateCommand rc {};
+        rc.cmd.targetGroupID = targetID;
+        rc.cmd.centerGroupID = centerID;
+        rc.cmd.offsetDeg = offset;
+        rc.cmd.duration = duration;
+        rc.cmd.elapsed = 0.0;
+        rc.cmd.easingType = easingType;
+        rc.cmd.easingRate = easingRate > 0.f ? easingRate : 2.f;
+        rc.cmd.lockObjectRotation = lockRotation;
+        rc.centerObj = centerObj;
+        if (centerObj) {
+            rc.cmd.centerX = centerObj->m_positionX;
+            rc.cmd.centerY = centerObj->m_positionY;
+            rc.cmd.hasCenterPoint = true;
+        }
+        rc.uniqueID = uniqueID;
+        rc.controlID = controlID;
+        rc.createdTick = tickCount;
+        rc.touchedTick = tickCount;
+        activeRotateCmds.push_back(rc);
+        watchGroupObjects(layer, targetID, 0.0, 0.0);
+    }
+
+    void noteMovedObjects(GJBaseGameLayer* layer, CCArray* objects, double dx, double dy) {
+        if (!layer || !objects || (!buf.avoidMovers && !buf.predictMovers)) {
+            return;
+        }
+        auto* playLayer = GameManager::get()->m_playLayer;
+        if (layer != playLayer || !playLayer->m_player1) {
+            return;
+        }
+        CCPoint pos = playLayer->m_player1->getPosition();
+        double px = pos.x;
+        double py = pos.y;
+        double endDx = dx * 60.0;
+        double endDy = dy * 60.0;
+        unsigned count = objects->count();
+        for (unsigned i = 0; i < count; ++i) {
+            auto* obj = static_cast<GameObject*>(objects->objectAtIndex(i));
+            if (!obj || !hasType(COLLIDING_TYPES, obj)) {
+                continue;
+            }
+            double ox = obj->m_positionX;
+            double oy = obj->m_positionY;
+            if (!prediction_policy::moverInReach(ox - dx, oy - dy, ox + endDx, oy + endDy, px, py)) {
+                continue;
+            }
+            touchObjectGroups(obj);
+            if (watched.size() < WATCH_LIMIT) {
+                auto [it, added] = watched.try_emplace(obj, Watched { ox - dx, oy - dy, -MOVER_TICKS });
+                if (added) {
+                    it->second.rot = obj->getRotation();
+                }
+            }
+        }
+    }
+
+    void notePreRotateObjects(GJBaseGameLayer* layer, CCArray* objects, float rotation, CCPoint position, CCPoint offset, bool finished) {
+        if (!layer || !objects || (!buf.avoidMovers && !buf.predictMovers)) {
+            return;
+        }
+        auto* playLayer = GameManager::get()->m_playLayer;
+        if (layer != playLayer || !playLayer->m_player1) {
+            return;
+        }
+        CCPoint pos = playLayer->m_player1->getPosition();
+        double px = pos.x;
+        double py = pos.y;
+        double cx = position.x + offset.x;
+        double cy = position.y + offset.y;
+        unsigned count = objects->count();
+        for (unsigned i = 0; i < count; ++i) {
+            auto* obj = static_cast<GameObject*>(objects->objectAtIndex(i));
+            if (!obj || !hasType(COLLIDING_TYPES, obj)) {
+                continue;
+            }
+            double ox = obj->m_positionX;
+            double oy = obj->m_positionY;
+            double rad = std::hypot(ox - cx, oy - cy);
+            if (!prediction_policy::moverInReach(ox - rad, oy - rad, ox + rad, oy + rad, px, py)) {
+                continue;
+            }
+            touchObjectGroups(obj);
+            if (obj->m_groups && obj->m_groupCount > 0) {
+                int gcount = std::min<int>(obj->m_groupCount, 10);
+                for (int gi = 0; gi < gcount; ++gi) {
+                    int gid = (*obj->m_groups)[gi];
+                    for (auto& rc : activeRotateCmds) {
+                        if (rc.cmd.targetGroupID == gid) {
+                            rc.cmd.centerX = cx;
+                            rc.cmd.centerY = cy;
+                            rc.cmd.hasCenterPoint = true;
+                            if (finished) {
+                                rc.cmd.elapsed = rc.cmd.duration;
+                            }
+                        }
+                    }
+                }
+            }
+            if (watched.size() < WATCH_LIMIT) {
+                auto [it, added] = watched.try_emplace(obj, Watched { ox, oy, -MOVER_TICKS });
+                if (added) {
+                    it->second.rot = obj->getRotation();
+                }
+                auto& w = it->second;
+                if (w.pivotTick != tickCount) {
+                    w.prevPivotStepDeg = (tickCount - w.pivotTick == 1) ? w.pivotStepDeg : 0.0;
+                    w.pivotStepDeg = rotation;
+                    w.pivotTick = tickCount;
+                }
+                else {
+                    w.pivotStepDeg += rotation;
+                }
+                w.pivotX = cx;
+                w.pivotY = cy;
+                w.hasPivot = !finished;
+            }
+        }
+    }
+
+    void notePreRotateSingle(GJBaseGameLayer* layer, GameObject* obj) {
+        if (!layer || !obj || (!buf.avoidMovers && !buf.predictMovers) || !hasType(COLLIDING_TYPES, obj)) {
+            return;
+        }
+        auto* playLayer = GameManager::get()->m_playLayer;
+        if (layer != playLayer || !playLayer->m_player1) {
+            return;
+        }
+        CCPoint pos = playLayer->m_player1->getPosition();
+        if (!prediction_policy::moverInReach(obj->m_positionX, obj->m_positionY, obj->m_positionX, obj->m_positionY, pos.x, pos.y)) {
+            return;
+        }
+        touchObjectGroups(obj);
+        if (watched.size() < WATCH_LIMIT) {
+            auto [it, added] = watched.try_emplace(obj, Watched { obj->m_positionX, obj->m_positionY, -MOVER_TICKS });
+            if (added) {
+                it->second.rot = obj->getRotation();
+            }
+        }
+    }
+
     void updateWatched() {
+        lastWatchedTick = tickCount;
         if (watched.size() > WATCH_LIMIT) {
             watched.clear();
         }
         movingNow.clear();
         // v2.41: objects far from you (passed long ago, or far ahead) are dropped instead of
-        // being checked every step; predictions never reach further than ~300 units.
+        // being checked every step; fast movers outside the static 800u window are kept if
+        // their velocity trajectory reaches the player's corridor.
         double px = 0.0;
+        double py = 0.0;
         bool prune = false;
         if (auto* layer = GameManager::get()->m_playLayer; layer && layer->m_player1) {
-            px = layer->m_player1->getPosition().x;
+            CCPoint pos = layer->m_player1->getPosition();
+            px = pos.x;
+            py = pos.y;
             prune = true;
         }
         for (auto it = watched.begin(); it != watched.end();) {
             auto* object = it->first;
             auto& w = it->second;
-            if (prune && std::abs(object->m_positionX - px) > 800.0) {
+            double ox = object->m_positionX;
+            double oy = object->m_positionY;
+            double stepDx = ox - w.x;
+            double stepDy = oy - w.y;
+            if (prune && std::abs(ox - px) > 800.0 &&
+                !prediction_policy::moverInReach(ox, oy, ox + stepDx * 60.0, oy + stepDy * 60.0, px, py)) {
                 it = watched.erase(it);
                 continue;
             }
             double rot = object->getRotation();
-            if (object->m_positionX != w.x || object->m_positionY != w.y || rot != w.rot) {
+            if (ox != w.x || oy != w.y || rot != w.rot) {
                 // called every step, so the change is the movement per step
                 bool consecutive = tickCount - w.movedTick == 1;
+                w.ppvx = consecutive ? w.pvx : 0.0;
+                w.ppvy = consecutive ? w.pvy : 0.0;
                 w.pvx = consecutive ? w.vx : 0.0;
                 w.pvy = consecutive ? w.vy : 0.0;
-                w.vx = object->m_positionX - w.x;
-                w.vy = object->m_positionY - w.y;
+                w.vx = stepDx;
+                w.vy = stepDy;
                 double dr = rot - w.rot;
+                w.pvrot = consecutive ? w.vrot : 0.0;
                 w.vrot = std::remainder(dr, 360.0);
-                w.x = object->m_positionX;
-                w.y = object->m_positionY;
+                w.x = ox;
+                w.y = oy;
                 w.rot = rot;
+                w.movedSteps = consecutive ? (w.movedSteps + 1) : 1;
                 w.movedTick = tickCount;
+                if (w.pivotTick != tickCount) {
+                    w.hasPivot = false;
+                    w.pivotStepDeg = 0.0;
+                    w.prevPivotStepDeg = 0.0;
+                }
                 movingNow.push_back(object);
             }
             else if (tickCount - w.movedTick > 1) {
-                w.vx = w.vy = w.pvx = w.pvy = w.vrot = 0.0;  // stopped
+                w.vx = w.vy = w.pvx = w.pvy = w.ppvx = w.ppvy = w.vrot = w.pvrot = 0.0;
+                w.movedSteps = 0;
+                w.hasPivot = false;
+                w.pivotStepDeg = 0.0;
+                w.prevPivotStepDeg = 0.0;
             }
             ++it;
         }
     }
 
+    void onPostMoveActionsStep(GJBaseGameLayer* layer, float dt) {
+        if (!layer || dt <= 0.f) {
+            return;
+        }
+        for (auto it = activeMoveCmds.begin(); it != activeMoveCmds.end();) {
+            it->cmd.elapsed += dt;
+            double dp = prediction_policy::easedDelta(
+                it->cmd.elapsed - dt, it->cmd.duration, dt, 1, it->cmd.easingType, it->cmd.easingRate
+            );
+            double expectedMove = std::hypot(it->cmd.dx, it->cmd.dy) * std::abs(dp);
+            bool stopped = expectedMove > 0.1 && (tickCount - it->touchedTick > 1) && (tickCount - it->createdTick > 1);
+            if (it->cmd.elapsed >= it->cmd.duration || stopped) {
+                it = activeMoveCmds.erase(it);
+            }
+            else {
+                ++it;
+            }
+        }
+        for (auto it = activeRotateCmds.begin(); it != activeRotateCmds.end();) {
+            if (it->centerObj) {
+                it->cmd.centerX = it->centerObj->m_positionX;
+                it->cmd.centerY = it->centerObj->m_positionY;
+                it->cmd.hasCenterPoint = true;
+            }
+            it->cmd.elapsed += dt;
+            double dp = prediction_policy::easedDelta(
+                it->cmd.elapsed - dt, it->cmd.duration, dt, 1, it->cmd.easingType, it->cmd.easingRate
+            );
+            double expectedDeg = std::abs(it->cmd.offsetDeg * dp);
+            bool stopped = expectedDeg > 0.1 && (tickCount - it->touchedTick > 1) && (tickCount - it->createdTick > 1);
+            if (it->cmd.elapsed >= it->cmd.duration || stopped) {
+                it = activeRotateCmds.erase(it);
+            }
+            else {
+                ++it;
+            }
+        }
+        if ((buf.avoidMovers || buf.predictMovers) && !watched.empty()) {
+            updateWatched();
+        }
+    }
+
     // v2.27 moving-object prediction. Objects near your path that are moving right now are
     // moved along their current motion during a prediction (where they'll be k steps
-    // later), and put back exactly afterwards. Straight-line movement only: easing,
-    // rotation and toggles still aren't predicted.
-    // v2.68: also curved paths (rotate triggers move objects around a center, Orbit's saws):
-    // when the direction of motion turned between the last two steps, it keeps turning by the
-    // same angle each step, and objects that spin keep spinning. Still put back exactly after.
+    // later), and put back exactly afterwards.
+    // v2.68: curved paths (rotate triggers move objects around a center, Orbit's saws).
+    // v2.75+: eased movement across all 19 GD easing styles and fast cross-section movers.
     struct Mover {
         GameObject* object;
-        double x, y, vx, vy;
-        double turn = 0.0;  // radians the motion direction turns per step (0 = straight)
-        double rotX = 0.0, rotY = 0.0, vrot = 0.0;  // both axes kept as they were (skewed objects)
-        double ax = 0.0, ay = 0.0;  // v2.75: speeding up / slowing down (easing), per step
-        int accelSteps = 0;         // v2.75: how long the easing is followed (until it would stop / over 3x speed)
+        prediction_policy::MoverState state;
+        double curX = 0.0;
+        double curY = 0.0;
+        double prevX = 0.0;
+        double prevY = 0.0;
     };
     std::vector<Mover> movers;
+
+    void addMoverForObject(GameObject* object, Watched const& w) {
+        for (auto const& existing : movers) {
+            if (existing.object == object) {
+                return;
+            }
+        }
+        prediction_policy::MoverSample sample {};
+        sample.x = object->m_positionX;
+        sample.y = object->m_positionY;
+        sample.vx = w.vx;
+        sample.vy = w.vy;
+        sample.pvx = w.pvx;
+        sample.pvy = w.pvy;
+        sample.ppvx = w.ppvx;
+        sample.ppvy = w.ppvy;
+        sample.rotX = object->getRotationX();
+        sample.rotY = object->getRotationY();
+        sample.vrot = w.vrot;
+        sample.pvrot = w.pvrot;
+        sample.movedSteps = std::max(1, w.movedSteps);
+        sample.hasPivot = w.hasPivot;
+        sample.pivotX = w.pivotX;
+        sample.pivotY = w.pivotY;
+        sample.pivotStepDeg = w.pivotStepDeg;
+        sample.prevPivotStepDeg = w.prevPivotStepDeg;
+
+        auto state = prediction_policy::buildMoverState(sample);
+
+        if (object->m_groups && object->m_groupCount > 0) {
+            int gcount = std::min<int>(object->m_groupCount, 10);
+            for (int gi = 0; gi < gcount; ++gi) {
+                int gid = (*object->m_groups)[gi];
+                if (gid <= 0) {
+                    continue;
+                }
+                for (auto const& mc : activeMoveCmds) {
+                    if (mc.cmd.groupID == gid && mc.cmd.elapsed < mc.cmd.duration &&
+                        state.moveCmdCount < static_cast<int>(state.moveCmds.size())) {
+                        state.moveCmds[state.moveCmdCount++] = mc.cmd;
+                    }
+                }
+                if (!state.hasRotateCmd) {
+                    for (auto const& rc : activeRotateCmds) {
+                        if (rc.cmd.targetGroupID == gid && rc.cmd.elapsed < rc.cmd.duration) {
+                            state.hasRotateCmd = true;
+                            state.rotateCmd = rc.cmd;
+                            if (!state.rotateCmd.hasCenterPoint && w.hasPivot) {
+                                state.rotateCmd.centerX = w.pivotX;
+                                state.rotateCmd.centerY = w.pivotY;
+                                state.rotateCmd.hasCenterPoint = true;
+                            }
+                            if (state.rotateCmd.centerGroupID > 0) {
+                                for (auto const& cmc : activeMoveCmds) {
+                                    if (cmc.cmd.groupID == state.rotateCmd.centerGroupID &&
+                                        cmc.cmd.elapsed < cmc.cmd.duration &&
+                                        state.centerMoveCmdCount < static_cast<int>(state.centerMoveCmds.size())) {
+                                        state.centerMoveCmds[state.centerMoveCmdCount++] = cmc.cmd;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.moveCmdCount > 0 || state.hasRotateCmd || w.vx != 0.0 || w.vy != 0.0 || w.vrot != 0.0) {
+            movers.push_back(Mover { object, state, sample.x, sample.y, sample.x, sample.y });
+        }
+    }
 
     void collectMovers() {
         movers.clear();
@@ -1064,62 +1505,69 @@ namespace {
             if (it == watched.end()) {
                 continue;
             }
-            auto const& w = it->second;
-            if ((w.vx != 0.0 || w.vy != 0.0 || w.vrot != 0.0) && tickCount - w.movedTick <= 1) {
-                Mover m { object, object->m_positionX, object->m_positionY, w.vx, w.vy };
-                double speed = std::hypot(w.vx, w.vy);
-                double prev = std::hypot(w.pvx, w.pvy);
-                if (speed > 1e-6 && prev > 1e-6) {
-                    double turn = std::remainder(std::atan2(w.vy, w.vx) - std::atan2(w.pvy, w.pvx), 6.283185307179586);
-                    double ratio = speed / prev;
-                    // a steady turn at a steady speed; anything wilder stays a straight line
-                    if (std::abs(turn) > 1e-4 && std::abs(turn) < 0.5 && ratio > 0.8 && ratio < 1.25) {
-                        m.turn = turn;
+            if (tickCount - it->second.movedTick <= 1) {
+                addMoverForObject(object, it->second);
+            }
+        }
+        // Include objects whose move / rotate command is active right now even on the tick the
+        // command was created or while passing through a Back / Bounce / Elastic turnaround apex.
+        if (!activeMoveCmds.empty() || !activeRotateCmds.empty()) {
+            for (auto const& [object, w] : watched) {
+                if (!object || !object->m_groups || object->m_groupCount <= 0) {
+                    continue;
+                }
+                int gcount = std::min<int>(object->m_groupCount, 10);
+                bool hasActive = false;
+                for (int gi = 0; gi < gcount && !hasActive; ++gi) {
+                    int gid = (*object->m_groups)[gi];
+                    for (auto const& mc : activeMoveCmds) {
+                        if (mc.cmd.groupID == gid && mc.cmd.elapsed < mc.cmd.duration) {
+                            hasActive = true;
+                            break;
+                        }
                     }
-                    // v2.75: straight, but faster or slower than the step before: eased movement
-                    else if (std::abs(turn) <= 1e-4 && std::abs(ratio - 1.0) > 1e-3 && ratio > 0.5 && ratio < 2.0) {
-                        m.ax = w.vx - w.pvx;
-                        m.ay = w.vy - w.pvy;
-                        double along = (m.ax * w.vx + m.ay * w.vy) / speed;  // + speeding up, - slowing down
-                        double steps = along < 0.0 ? speed / -along : 2.0 * speed / along;
-                        m.accelSteps = static_cast<int>(std::min(steps, 1000.0));
+                    for (auto const& rc : activeRotateCmds) {
+                        if (rc.cmd.targetGroupID == gid && rc.cmd.elapsed < rc.cmd.duration) {
+                            hasActive = true;
+                            break;
+                        }
                     }
                 }
-                m.rotX = object->getRotationX();
-                m.rotY = object->getRotationY();
-                m.vrot = w.vrot;
-                movers.push_back(m);
+                if (hasActive) {
+                    addMoverForObject(object, w);
+                }
             }
         }
     }
 
     void placeMovers(int steps) {
-        for (auto const& m : movers) {
-            double x = m.x + m.vx * steps;
-            double y = m.y + m.vy * steps;
-            if (m.accelSteps > 0 && steps > 0) {
-                // eased: the speed keeps changing the same way, then stays (stopped or at 3x)
-                int n = std::min(steps, m.accelSteps);
-                double grow = 0.5 * n * (n + 1);
-                x = m.x + m.vx * steps + m.ax * (grow + static_cast<double>(n) * (steps - n));
-                y = m.y + m.vy * steps + m.ay * (grow + static_cast<double>(n) * (steps - n));
+        double stepDt = buf.tickLength > 0.f ? buf.tickLength : TICK;
+        double playerDx = 0.0;
+        double playerDy = 0.0;
+        if (steps > 0 && buf.ghost1) {
+            CCPoint gp = buf.ghost1->getPosition();
+            playerDx = gp.x - buf.simStartP1.x;
+            playerDy = gp.y - buf.simStartP1.y;
+        }
+        for (auto& m : movers) {
+            auto pose = prediction_policy::stepMoverState(m.state, steps, stepDt, playerDx, playerDy);
+            if (steps <= 1) {
+                m.prevX = m.state.x;
+                m.prevY = m.state.y;
             }
-            if (m.turn != 0.0 && steps > 0) {
-                // sum of the step vector turned by `turn` once more every step
-                std::complex<double> v { m.vx, m.vy };
-                auto rho = std::polar(1.0, m.turn);
-                auto moved = v * rho * (1.0 - std::pow(rho, steps)) / (1.0 - rho);
-                x = m.x + moved.real();
-                y = m.y + moved.imag();
+            else {
+                m.prevX = m.curX;
+                m.prevY = m.curY;
             }
-            if (m.vrot != 0.0) {
-                double spun = steps == 0 ? 0.0 : m.vrot * steps;
-                m.object->setRotationX(static_cast<float>(m.rotX + spun));
-                m.object->setRotationY(static_cast<float>(m.rotY + spun));
+            m.curX = pose.x;
+            m.curY = pose.y;
+            if (pose.rotX != m.state.rotX || pose.rotY != m.state.rotY || steps == 0) {
+                m.object->setRotationX(static_cast<float>(pose.rotX));
+                m.object->setRotationY(static_cast<float>(pose.rotY));
             }
-            m.object->setPosition({ static_cast<float>(x), static_cast<float>(y) });
-            m.object->m_positionX = x;
-            m.object->m_positionY = y;
+            m.object->setPosition({ static_cast<float>(pose.x), static_cast<float>(pose.y) });
+            m.object->m_positionX = pose.x;
+            m.object->m_positionY = pose.y;
             m.object->setObjectRectDirty(true);
             m.object->m_isOrientedBoxDirty = true;
         }
@@ -1459,7 +1907,49 @@ namespace {
         ghost->m_collisionLogBottom->removeAllObjects();
         ghost->m_collisionLogLeft->removeAllObjects();
         ghost->m_collisionLogRight->removeAllObjects();
+        buf.collisionCheckedStep = false;
         layer->checkCollisions(ghost, dt, false);
+        if (!buf.ghostDied && buf.predictMovers && !movers.empty()) {
+            if (!buf.collisionCheckedStep) {
+                static gd::vector<GameObject*> empty;
+                empty.clear();
+                layer->collisionCheckObjects(ghost, &empty, 0, dt);
+            }
+            if (!buf.ghostDied) {
+                CCPoint gp = ghost->getPosition();
+                static gd::vector<GameObject*> sweep;
+                for (auto& m : movers) {
+                    if (buf.ghostDied) {
+                        break;
+                    }
+                    if (!prediction_policy::needsSweepCheck(m.prevX, m.prevY, m.curX, m.curY, gp.x, gp.y)) {
+                        continue;
+                    }
+                    if (!buf.simDisabled.empty() && buf.simDisabled.contains(m.object)) {
+                        continue;
+                    }
+                    if (!buf.harmless.empty() && buf.harmless.contains(m.object)) {
+                        continue;
+                    }
+                    double alpha = prediction_policy::closestSweepFraction(m.prevX, m.prevY, m.curX, m.curY, gp.x, gp.y);
+                    double sx = m.prevX + alpha * (m.curX - m.prevX);
+                    double sy = m.prevY + alpha * (m.curY - m.prevY);
+                    m.object->setPosition({ static_cast<float>(sx), static_cast<float>(sy) });
+                    m.object->m_positionX = sx;
+                    m.object->m_positionY = sy;
+                    m.object->setObjectRectDirty(true);
+                    m.object->m_isOrientedBoxDirty = true;
+                    sweep.clear();
+                    sweep.push_back(m.object);
+                    layer->GJBaseGameLayer::collisionCheckObjects(ghost, &sweep, 1, dt);
+                    m.object->setPosition({ static_cast<float>(m.curX), static_cast<float>(m.curY) });
+                    m.object->m_positionX = m.curX;
+                    m.object->m_positionY = m.curY;
+                    m.object->setObjectRectDirty(true);
+                    m.object->m_isOrientedBoxDirty = true;
+                }
+            }
+        }
     }
 
     bool isFlying(PlayerObject* player) {
@@ -1530,6 +2020,7 @@ namespace {
             buf.coreRect2 = coreOf(buf.realRect2);
         }
         copyState(buf.ghost1, p1);
+        buf.simStartP1 = buf.ghost1->getPosition();
         if (second) {
             copyState(buf.ghost2, p2);
         }
@@ -3413,6 +3904,9 @@ namespace {
 
         auto* p1 = self->m_player1;
         auto* p2 = dual ? layer->m_player2 : nullptr;
+        if ((buf.avoidMovers || buf.predictMovers) && !watched.empty() && lastWatchedTick != tickCount) {
+            updateWatched();
+        }
 
         // v2.18 Click Between Frames: a click that arrives in the middle of P1's physics step
         // landed `midTick` of the way through the tick (measured from how far P1 has moved
@@ -4186,7 +4680,7 @@ namespace {
         if (buf.sinceInput <= 998) {
             ++buf.sinceInput;
         }
-        if ((buf.avoidMovers || buf.predictMovers) && !watched.empty()) {
+        if ((buf.avoidMovers || buf.predictMovers) && !watched.empty() && lastWatchedTick != tickCount) {
             updateWatched();
         }
 
@@ -4844,6 +5338,12 @@ class $modify(BufPlayLayer, PlayLayer) {
             buf.pathNode->clear();
         }
         buf.autoReleased = false;
+        watched.clear();
+        movingNow.clear();
+        movers.clear();
+        activeMoveCmds.clear();
+        activeRotateCmds.clear();
+        lastWatchedTick = -1;
         drift.active = false;
         PlayLayer::resetLevel();
     }
@@ -5167,6 +5667,46 @@ class $modify(BufKeyboard, CCKeyboardDispatcher) {
     }
 };
 
+class $modify(BufEffectManager, GJEffectManager) {
+    void createMoveCommand(
+        CCPoint pt, int groupID, float duration, int easingType, float easingRate,
+        bool lockPlayerX, bool lockPlayerY, bool lockCameraX, bool lockCameraY,
+        float moveModX, float moveModY, int uniqueID, int controlID
+    ) {
+        GJEffectManager::createMoveCommand(
+            pt, groupID, duration, easingType, easingRate,
+            lockPlayerX, lockPlayerY, lockCameraX, lockCameraY,
+            moveModX, moveModY, uniqueID, controlID
+        );
+        if (!buf.simulating) {
+            onMoveCommandCreated(
+                pt, groupID, duration, easingType, easingRate,
+                lockPlayerX, lockPlayerY, lockCameraX, lockCameraY,
+                moveModX, moveModY, uniqueID, controlID
+            );
+        }
+    }
+
+    void createRotateCommand(
+        float offset, float duration, int targetID, int centerID,
+        int easingType, float easingRate, bool lockRotation,
+        bool player1, bool player2, int uniqueID, int controlID
+    ) {
+        GJEffectManager::createRotateCommand(
+            offset, duration, targetID, centerID,
+            easingType, easingRate, lockRotation,
+            player1, player2, uniqueID, controlID
+        );
+        if (!buf.simulating) {
+            onRotateCommandCreated(
+                offset, duration, targetID, centerID,
+                easingType, easingRate, lockRotation,
+                player1, player2, uniqueID, controlID
+            );
+        }
+    }
+};
+
 class $modify(BufBaseGameLayer, GJBaseGameLayer) {
     static void onModify(auto& self) {
         (void)self.setHookPriority("GJBaseGameLayer::canBeActivatedByPlayer", HOOK_PRIORITY);
@@ -5176,6 +5716,34 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         (void)self.setHookPriority("GJBaseGameLayer::flipGravity", HOOK_PRIORITY);
         (void)self.setHookPriority("GJBaseGameLayer::gameEventTriggered", HOOK_PRIORITY);
         (void)self.setHookPriority("GJBaseGameLayer::playerWillSwitchMode", HOOK_PRIORITY);
+    }
+
+    void moveObjects(CCArray* objects, double dx, double dy, bool lockPlayerY) {
+        GJBaseGameLayer::moveObjects(objects, dx, dy, lockPlayerY);
+        if (!buf.simulating && objects && (dx != 0.0 || dy != 0.0)) {
+            noteMovedObjects(this, objects, dx, dy);
+        }
+    }
+
+    void rotateObjects(CCArray* objects, float rotation, CCPoint position, CCPoint offset, bool finished, bool unused) {
+        if (!buf.simulating && objects && rotation != 0.f) {
+            notePreRotateObjects(this, objects, rotation, position, offset, finished);
+        }
+        GJBaseGameLayer::rotateObjects(objects, rotation, position, offset, finished, unused);
+    }
+
+    void rotateObject(GameObject* object, float rotation) {
+        if (!buf.simulating && object && rotation != 0.f) {
+            notePreRotateSingle(this, object);
+        }
+        GJBaseGameLayer::rotateObject(object, rotation);
+    }
+
+    void processMoveActionsStep(float dt, bool visibleFrame) {
+        GJBaseGameLayer::processMoveActionsStep(dt, visibleFrame);
+        if (!buf.simulating) {
+            onPostMoveActionsStep(this, dt);
+        }
     }
 
     // During a simulation the ghost may use each object once; the real activation
@@ -5219,13 +5787,23 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
 
     void collisionCheckObjects(PlayerObject* player, gd::vector<GameObject*>* objects, int objectCount, float dt) {
         if (!buf.simulating) {
+            if ((buf.avoidMovers || buf.predictMovers) && objects) {
+                auto& list = *objects;
+                for (int i = 0; i < objectCount; ++i) {
+                    auto* object = list[i];
+                    if (object && hasType(COLLIDING_TYPES, object)) {
+                        watchObject(object);
+                    }
+                }
+            }
             GJBaseGameLayer::collisionCheckObjects(player, objects, objectCount, dt);
             return;
         }
+        buf.collisionCheckedStep = true;
         static gd::vector<GameObject*> relevant;
         relevant.clear();
-        if (static_cast<int>(relevant.capacity()) < objectCount) {
-            relevant.reserve(objectCount);
+        if (static_cast<int>(relevant.capacity()) < objectCount + static_cast<int>(movers.size())) {
+            relevant.reserve(objectCount + static_cast<int>(movers.size()));
         }
 
         // Hot loop: runs for every nearby object, every ghost tick. One type lookup per
@@ -5306,6 +5884,46 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 }
             }
         }
+
+        // Fast-moving objects that started in another 100x100 section aren't in `*objects`
+        // when `placeMovers` moves them into the ghost's path; include any that are now near
+        // the ghost so cross-section fast movers are collision-checked on every step.
+        if (buf.predictMovers && !movers.empty()) {
+            CCPoint gp = player->getPosition();
+            for (auto const& m : movers) {
+                auto* object = m.object;
+                if (!object || !prediction_policy::moverNearGhost(m.curX, m.curY, m.prevX, m.prevY, gp.x, gp.y)) {
+                    continue;
+                }
+                if (!buf.simDisabled.empty() && buf.simDisabled.contains(object)) {
+                    continue;
+                }
+                auto type = static_cast<unsigned>(object->m_objectType);
+                uint64_t bit = type < 64 ? (1ull << type) : 0;
+                if (!(COLLIDING_TYPES & bit)) {
+                    continue;
+                }
+                if (buf.haveRealRect && (bit & HAZARD_TYPES)) {
+                    if (!buf.harmless.empty() && buf.harmless.contains(object)) {
+                        continue;
+                    }
+                    if (buf.simTick <= 1) {
+                        auto const& r = object->getObjectRect();
+                        if (r.intersectsRect(buf.coreRect1) || r.intersectsRect(buf.coreRect2)) {
+                            buf.harmless.insert(object);
+                            continue;
+                        }
+                    }
+                }
+                if (std::find(relevant.begin(), relevant.end(), object) == relevant.end()) {
+                    relevant.push_back(object);
+                    if (buf.trackMovers) {
+                        watchObject(object);
+                    }
+                }
+            }
+        }
+
         GJBaseGameLayer::collisionCheckObjects(player, &relevant, static_cast<int>(relevant.size()), dt);
     }
 

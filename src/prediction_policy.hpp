@@ -1,6 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <complex>
 
 // Policy values are in physics ticks; callers convert 240 Hz constants with st().
 namespace prediction_policy {
@@ -126,4 +129,654 @@ namespace prediction_policy {
         return chain > 0 ? std::min(horizon + chain * perOrb, cap) : horizon;
     }
 
+    // All 19 Geometry Dash move / rotate trigger easing styles (matches EasingType 0..18).
+    enum class EasingStyle : int {
+        None = 0,
+        EaseInOut = 1,
+        EaseIn = 2,
+        EaseOut = 3,
+        ElasticInOut = 4,
+        ElasticIn = 5,
+        ElasticOut = 6,
+        BounceInOut = 7,
+        BounceIn = 8,
+        BounceOut = 9,
+        ExponentialInOut = 10,
+        ExponentialIn = 11,
+        ExponentialOut = 12,
+        SineInOut = 13,
+        SineIn = 14,
+        SineOut = 15,
+        BackInOut = 16,
+        BackIn = 17,
+        BackOut = 18,
+    };
+
+    // Cocos2d-x piecewise quadratic bounce curve used by BounceIn / BounceOut / BounceInOut.
+    constexpr double bounceOutTime(double t) {
+        if (t < 1.0 / 2.75) {
+            return 7.5625 * t * t;
+        }
+        if (t < 2.0 / 2.75) {
+            t -= 1.5 / 2.75;
+            return 7.5625 * t * t + 0.75;
+        }
+        if (t < 2.5 / 2.75) {
+            t -= 2.25 / 2.75;
+            return 7.5625 * t * t + 0.9375;
+        }
+        t -= 2.625 / 2.75;
+        return 7.5625 * t * t + 0.984375;
+    }
+
+    // Evaluates GD's easing curve at normalized progress t in [0, 1] for any EasingStyle.
+    inline double easedProgress(double t, int style, double rate = 2.0) {
+        if (t <= 0.0) {
+            return 0.0;
+        }
+        if (t >= 1.0) {
+            return 1.0;
+        }
+        constexpr double pi = 3.14159265358979323846;
+        constexpr double halfPi = 1.57079632679489661923;
+        constexpr double twoPi = 6.28318530717958647692;
+        double r = rate > 0.0 ? rate : 2.0;
+        switch (static_cast<EasingStyle>(style)) {
+            case EasingStyle::None:
+            default:
+                return t;
+            case EasingStyle::EaseInOut: {
+                double u = t * 2.0;
+                return u < 1.0 ? 0.5 * std::pow(u, r) : 1.0 - 0.5 * std::pow(2.0 - u, r);
+            }
+            case EasingStyle::EaseIn:
+               return std::pow(t, r);
+            case EasingStyle::EaseOut:
+                return std::pow(t, 1.0 / r);
+            case EasingStyle::ElasticInOut: {
+                double p = (rate > 0.0 && std::abs(rate - 2.0) > 1e-6) ? rate : 0.3;
+                double s = p / 4.0;
+                double u = t * 2.0 - 1.0;
+                if (u < 0.0) {
+                    return -0.5 * std::pow(2.0, 10.0 * u) * std::sin((u - s) * twoPi / p);
+                }
+                return std::pow(2.0, -10.0 * u) * std::sin((u - s) * twoPi / p) * 0.5 + 1.0;
+            }
+            case EasingStyle::ElasticIn: {
+                double p = (rate > 0.0 && std::abs(rate - 2.0) > 1e-6) ? rate : 0.3;
+                double s = p / 4.0;
+                double u = t - 1.0;
+                return -std::pow(2.0, 10.0 * u) * std::sin((u - s) * twoPi / p);
+            }
+            case EasingStyle::ElasticOut: {
+                double p = (rate > 0.0 && std::abs(rate - 2.0) > 1e-6) ? rate : 0.3;
+                double s = p / 4.0;
+                return std::pow(2.0, -10.0 * t) * std::sin((t - s) * twoPi / p) + 1.0;
+            }
+            case EasingStyle::BounceInOut:
+                return t < 0.5
+                    ? (1.0 - bounceOutTime(1.0 - t * 2.0)) * 0.5
+                    : bounceOutTime(t * 2.0 - 1.0) * 0.5 + 0.5;
+            case EasingStyle::BounceIn:
+                return 1.0 - bounceOutTime(1.0 - t);
+            case EasingStyle::BounceOut:
+                return bounceOutTime(t);
+            case EasingStyle::ExponentialInOut: {
+                double u = t * 2.0;
+                return u < 1.0
+                    ? 0.5 * std::pow(2.0, 10.0 * (u - 1.0))
+                    : 0.5 * (-std::pow(2.0, -10.0 * (u - 1.0)) + 2.0);
+            }
+            case EasingStyle::ExponentialIn:
+                return std::pow(2.0, 10.0 * (t - 1.0));
+            case EasingStyle::ExponentialOut:
+                return -std::pow(2.0, -10.0 * t) + 1.0;
+            case EasingStyle::SineInOut:
+                return -0.5 * (std::cos(pi * t) - 1.0);
+            case EasingStyle::SineIn:
+                return -std::cos(t * halfPi) + 1.0;
+            case EasingStyle::SineOut:
+                return std::sin(t * halfPi);
+            case EasingStyle::BackInOut: {
+                constexpr double overshoot = 1.70158 * 1.525;
+                double u = t * 2.0;
+                if (u < 1.0) {
+                    return 0.5 * (u * u * ((overshoot + 1.0) * u - overshoot));
+                }
+                u -= 2.0;
+                return 0.5 * (u * u * ((overshoot + 1.0) * u + overshoot)) + 1.0;
+            }
+            case EasingStyle::BackIn: {
+                constexpr double overshoot = 1.70158;
+                return t * t * ((overshoot + 1.0) * t - overshoot);
+            }
+            case EasingStyle::BackOut: {
+                constexpr double overshoot = 1.70158;
+                double u = t - 1.0;
+                return u * u * ((overshoot + 1.0) * u + overshoot) + 1.0;
+            }
+        }
+    }
+
+    inline double easedProgress(double t, EasingStyle style, double rate = 2.0) {
+        return easedProgress(t, static_cast<int>(style), rate);
+    }
+
+    // Fraction of a command's total offset added between `elapsed` and `elapsed + steps * stepDt`.
+    inline double easedDelta(double elapsed, double duration, double stepDt, int steps, int style, double rate = 2.0) {
+        if (steps <= 0 || duration <= 0.0 || elapsed >= duration || stepDt <= 0.0) {
+            return 0.0;
+        }
+        double t0 = std::clamp(elapsed / duration, 0.0, 1.0);
+        double t1 = std::clamp((elapsed + steps * stepDt) / duration, 0.0, 1.0);
+        return easedProgress(t1, style, rate) - easedProgress(t0, style, rate);
+    }
+
+    inline double easedDelta(double elapsed, double duration, double stepDt, int steps, EasingStyle style, double rate = 2.0) {
+        return easedDelta(elapsed, duration, stepDt, steps, static_cast<int>(style), rate);
+    }
+
+    // Whether an object at (ox, oy) moving toward (endX, endY) can enter the player's
+    // prediction corridor around (px, py). Fast movers starting far outside the 800u static
+    // window are kept as long as their trajectory crosses the corridor.
+    constexpr bool moverInReach(
+        double ox, double oy,
+        double endX, double endY,
+        double px, double py,
+        double behindMargin = 240.0,
+        double aheadMargin = 900.0,
+        double verticalMargin = 600.0
+    ) {
+        double minX = std::min(ox, endX);
+        double maxX = std::max(ox, endX);
+        if (maxX < px - behindMargin || minX > px + aheadMargin) {
+            return false;
+        }
+        double minY = std::min(oy, endY);
+        double maxY = std::max(oy, endY);
+        if (maxY < py - verticalMargin || minY > py + verticalMargin) {
+            return false;
+        }
+        return true;
+    }
+
+    // Whether a mover (or the segment it swept between prev and cur on this step) is close
+    // enough to the ghost (gx, gy) to need a collision check, even if it started in another
+    // 100x100 spatial section.
+    constexpr bool moverNearGhost(
+        double curX, double curY,
+        double prevX, double prevY,
+        double gx, double gy,
+        double pad = 140.0
+    ) {
+        double minX = std::min(curX, prevX) - pad;
+        double maxX = std::max(curX, prevX) + pad;
+        if (gx < minX || gx > maxX) {
+            return false;
+        }
+        double minY = std::min(curY, prevY) - pad;
+        double maxY = std::max(curY, prevY) + pad;
+        return gy >= minY && gy <= maxY;
+    }
+
+    // Fraction alpha in [0, 1] along the step segment (x0, y0) -> (x1, y1) where a fast mover
+    // passes closest to the ghost (gx, gy).
+    constexpr double closestSweepFraction(
+        double x0, double y0,
+        double x1, double y1,
+        double gx, double gy
+    ) {
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        double lenSq = dx * dx + dy * dy;
+        if (lenSq <= 1e-9) {
+            return 1.0;
+        }
+        double proj = ((gx - x0) * dx + (gy - y0) * dy) / lenSq;
+        return std::clamp(proj, 0.0, 1.0);
+    }
+
+    // An extremely fast mover that travels more than `minStepDist` in a single physics tick
+    // can step completely across the ghost's hitbox between tick t and tick t + 1. Returns
+    // true when an intermediate collision check at `closestSweepFraction` is needed.
+    inline bool needsSweepCheck(
+        double x0, double y0,
+        double x1, double y1,
+        double gx, double gy,
+        double minStepDist = 18.0,
+        double hitRadius = 72.0
+    ) {
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        if (dx * dx + dy * dy < minStepDist * minStepDist) {
+            return false;
+        }
+        double alpha = closestSweepFraction(x0, y0, x1, y1, gx, gy);
+        if (alpha <= 0.05 || alpha >= 0.95) {
+            return false;
+        }
+        double cx = x0 + alpha * dx;
+        double cy = y0 + alpha * dy;
+        double ex = cx - gx;
+        double ey = cy - gy;
+        return ex * ex + ey * ey <= hitRadius * hitRadius;
+    }
+
+    struct EasedMoveCmd {
+        int groupID = 0;
+        double dx = 0.0;
+        double dy = 0.0;
+        double duration = 0.0;
+        double elapsed = 0.0;
+        int easingType = 0;
+        double easingRate = 2.0;
+        bool lockPlayerX = false;
+        bool lockPlayerY = false;
+        double moveModX = 1.0;
+        double moveModY = 1.0;
+    };
+
+    struct EasedRotateCmd {
+        int targetGroupID = 0;
+        int centerGroupID = 0;
+        double offsetDeg = 0.0;
+        double duration = 0.0;
+        double elapsed = 0.0;
+        int easingType = 0;
+        double easingRate = 2.0;
+        bool lockObjectRotation = false;
+        double centerX = 0.0;
+        double centerY = 0.0;
+        bool hasCenterPoint = false;
+    };
+
+    struct MoverSample {
+        double x = 0.0;
+        double y = 0.0;
+        double vx = 0.0;
+        double vy = 0.0;
+        double pvx = 0.0;
+        double pvy = 0.0;
+        double ppvx = 0.0;
+        double ppvy = 0.0;
+        double rotX = 0.0;
+        double rotY = 0.0;
+        double vrot = 0.0;
+        double pvrot = 0.0;
+        int movedSteps = 1;
+        bool hasPivot = false;
+        double pivotX = 0.0;
+        double pivotY = 0.0;
+        double pivotStepDeg = 0.0;
+        double prevPivotStepDeg = 0.0;
+    };
+
+    struct MoverPose {
+        double x = 0.0;
+        double y = 0.0;
+        double rotX = 0.0;
+        double rotY = 0.0;
+    };
+
+    struct MoverState {
+        double x = 0.0;
+        double y = 0.0;
+        double vx = 0.0;
+        double vy = 0.0;
+        double ux = 0.0;
+        double uy = 0.0;
+        double speed0 = 0.0;
+        double turn = 0.0;
+        double alongAccel = 0.0;
+        double jerk = 0.0;
+        double geomRatio = 0.0;
+        int accelSteps = 0;
+        bool stopsAtEnd = false;
+        double rotX = 0.0;
+        double rotY = 0.0;
+        double vrot = 0.0;
+        double arot = 0.0;
+        int rotAccelSteps = 0;
+        bool rotStopsAtEnd = false;
+        bool hasPivot = false;
+        double pivotX = 0.0;
+        double pivotY = 0.0;
+        double pivotStepDeg = 0.0;
+        double pivotAccelDeg = 0.0;
+        int pivotAccelSteps = 0;
+        bool pivotStopsAtEnd = false;
+        std::array<EasedMoveCmd, 4> moveCmds {};
+        int moveCmdCount = 0;
+        bool hasRotateCmd = false;
+        EasedRotateCmd rotateCmd {};
+        std::array<EasedMoveCmd, 2> centerMoveCmds {};
+        int centerMoveCmdCount = 0;
+    };
+
+    inline MoverState buildMoverState(MoverSample const& s) {
+        constexpr double pi = 3.14159265358979323846;
+        constexpr double twoPi = 6.28318530717958647692;
+
+        MoverState m {};
+        m.x = s.x;
+        m.y = s.y;
+        m.vx = s.vx;
+        m.vy = s.vy;
+        m.rotX = s.rotX;
+        m.rotY = s.rotY;
+        m.vrot = s.vrot;
+
+        // Spin easing (speeding up or slowing down rotation).
+        if (std::abs(s.vrot) > 1e-4 && std::abs(s.pvrot) > 1e-4) {
+            double dr = std::remainder(s.vrot - s.pvrot, 360.0);
+            if (std::abs(dr) > 1e-3) {
+                m.arot = dr;
+                if (dr * s.vrot < 0.0) {
+                    m.rotAccelSteps = static_cast<int>(std::clamp(std::floor(std::abs(s.vrot / dr)), 1.0, 1000.0));
+                    m.rotStopsAtEnd = true;
+                }
+                else {
+                    m.rotAccelSteps = static_cast<int>(std::clamp(2.0 * std::abs(s.vrot / dr), 1.0, 1000.0));
+                    m.rotStopsAtEnd = false;
+                }
+            }
+        }
+
+        // Explicit pivot rotation from rotateObjects.
+        if (s.hasPivot && std::abs(s.pivotStepDeg) > 1e-4) {
+            m.hasPivot = true;
+            m.pivotX = s.pivotX;
+            m.pivotY = s.pivotY;
+            m.pivotStepDeg = s.pivotStepDeg;
+            if (std::abs(s.prevPivotStepDeg) > 1e-4) {
+                double dw = s.pivotStepDeg - s.prevPivotStepDeg;
+                if (std::abs(dw) > 1e-4) {
+                    m.pivotAccelDeg = dw;
+                    if (dw * s.pivotStepDeg < 0.0) {
+                        m.pivotAccelSteps = static_cast<int>(std::clamp(std::floor(std::abs(s.pivotStepDeg / dw)), 1.0, 1000.0));
+                        m.pivotStopsAtEnd = true;
+                    }
+                    else {
+                        m.pivotAccelSteps = static_cast<int>(std::clamp(2.0 * std::abs(s.pivotStepDeg / dw), 1.0, 1000.0));
+                        m.pivotStopsAtEnd = false;
+                    }
+                }
+            }
+        }
+
+        double speed0 = std::hypot(s.vx, s.vy);
+        m.speed0 = speed0;
+        if (speed0 <= 1e-6) {
+            return m;
+        }
+        m.ux = s.vx / speed0;
+        m.uy = s.vy / speed0;
+
+        double speed1 = std::hypot(s.pvx, s.pvy);
+        if (speed1 <= 1e-6) {
+            return m;
+        }
+
+        double rawTurn = std::remainder(std::atan2(s.vy, s.vx) - std::atan2(s.pvy, s.pvx), twoPi);
+        bool reversed1D = std::abs(std::abs(rawTurn) - pi) < 0.2;
+        if (!reversed1D && std::abs(rawTurn) > 1e-4 && std::abs(rawTurn) < 2.4) {
+            m.turn = rawTurn;
+        }
+
+        // Signed longitudinal velocities along the path (or along the 1D line across reversals).
+        double s0 = speed0;
+        double s1 = (m.turn != 0.0) ? speed1 : (s.pvx * m.ux + s.pvy * m.uy);
+        double a0 = s0 - s1;
+
+        double speed2 = std::hypot(s.ppvx, s.ppvy);
+        bool havePrev2 = speed2 > 1e-6;
+        if (havePrev2 && m.turn == 0.0) {
+            double cross2 = std::abs(s.ppvx * m.uy - s.ppvy * m.ux);
+            if (cross2 > 0.15 * speed2) {
+                havePrev2 = false;
+            }
+        }
+
+        if (havePrev2) {
+            double s2 = (m.turn != 0.0) ? speed2 : (s.ppvx * m.ux + s.ppvy * m.uy);
+            double a1 = s1 - s2;
+            double j = a0 - a1;
+
+            // Geometric / exponential progression (ExponentialIn / ExponentialOut).
+            if (s0 > 1e-6 && s1 > 1e-6 && s2 > 1e-6) {
+                double r0 = s0 / s1;
+                double r1 = s1 / s2;
+                bool bothDecay = r0 < 0.995 && r1 < 0.995 && r0 > 0.05 && r1 > 0.05;
+                bool bothGrow = r0 > 1.005 && r1 > 1.005 && r0 < 4.5 && r1 < 4.5;
+                if ((bothDecay || bothGrow) &&
+                    std::abs(r0 - r1) / std::max(r0, r1) < 0.04 &&
+                    std::abs(j) > 0.04 * std::abs(a0)) {
+                    m.geomRatio = r0;
+                    if (bothGrow) {
+                        m.accelSteps = static_cast<int>(std::clamp(std::log(3.5) / std::log(r0), 1.0, 1000.0));
+                    }
+                    return m;
+                }
+            }
+
+            // Cubic / inflection / reversal easing (BackIn, BackOut, BackInOut, EaseInOut, SineInOut, EaseIn rate>=3).
+            double scale = std::max({ s0, std::abs(s1), std::abs(s2) });
+            if (std::abs(j) > 1e-4 * scale) {
+                m.alongAccel = a0;
+                m.jerk = j;
+                if (j < 0.0) {
+                    double b = a0 + 0.5 * j;
+                    double disc = std::max(0.0, b * b - 2.0 * j * s0);
+                    double kZero = (-b - std::sqrt(disc)) / j;
+                    // Monotonic deceleration (SineOut, EaseOut, second half of InOut) stops at v = 0;
+                    // a short wind-up that accelerated and then sharply reversed jerk (BackIn) crosses 0.
+                    if (a0 <= 0.0 && a1 <= 0.0) {
+                        m.accelSteps = static_cast<int>(std::clamp(std::floor(kZero), 1.0, 1000.0));
+                        m.stopsAtEnd = true;
+                    }
+                    else if (a1 > 0.0 && j < -0.25 * a1) {
+                        double targetV = -16.0 * scale;
+                        double discRev = std::max(0.0, b * b - 2.0 * j * (s0 - targetV));
+                        double kRev = (-b - std::sqrt(discRev)) / j;
+                        m.accelSteps = static_cast<int>(std::clamp(std::ceil(kRev), 1.0, 1000.0));
+                        m.stopsAtEnd = false;
+                    }
+                    else {
+                        m.accelSteps = static_cast<int>(std::clamp(std::floor(kZero), 1.0, 1000.0));
+                        m.stopsAtEnd = true;
+                    }
+                }
+                else {
+                    double maxV = 3.5 * scale;
+                    double b = a0 + 0.5 * j;
+                    double disc = std::max(0.0, b * b - 2.0 * j * (s0 - maxV));
+                    double kCap = (-b + std::sqrt(disc)) / j;
+                    m.accelSteps = static_cast<int>(std::clamp(std::ceil(kCap), 1.0, 1000.0));
+                    m.stopsAtEnd = false;
+                }
+                return m;
+            }
+        }
+
+        // 2-step acceleration / deceleration (including fast ratios <= 0.5 or >= 2.0 and bounce/back reversals).
+        if (std::abs(a0) > 1e-4 * std::max(1.0, s0)) {
+            m.alongAccel = a0;
+            if (a0 < 0.0) {
+                m.accelSteps = static_cast<int>(std::clamp(std::floor(s0 / -a0), 1.0, 1000.0));
+                m.stopsAtEnd = true;
+            }
+            else {
+                m.accelSteps = static_cast<int>(std::clamp(2.0 * s0 / a0, 1.0, 1000.0));
+                m.stopsAtEnd = false;
+            }
+        }
+        return m;
+    }
+
+    inline double step1DDistance(MoverState const& m, int steps) {
+        if (steps <= 0 || m.speed0 <= 1e-6) {
+            return 0.0;
+        }
+        if (m.geomRatio > 0.0) {
+            if (m.geomRatio < 1.0) {
+                return m.speed0 * m.geomRatio * (1.0 - std::pow(m.geomRatio, steps)) / (1.0 - m.geomRatio);
+            }
+            int n = std::min(steps, std::max(1, m.accelSteps));
+            double geomSum = m.speed0 * m.geomRatio * (std::pow(m.geomRatio, n) - 1.0) / (m.geomRatio - 1.0);
+            double termV = m.speed0 * std::pow(m.geomRatio, n);
+            return geomSum + termV * static_cast<double>(steps - n);
+        }
+        if (m.jerk != 0.0 && m.accelSteps > 0) {
+            int n = std::min(steps, m.accelSteps);
+            double dn = static_cast<double>(n);
+            double cubicDist = dn * m.speed0 +
+                0.5 * dn * (dn + 1.0) * m.alongAccel +
+                (dn * (dn + 1.0) * (dn + 2.0) / 6.0) * m.jerk;
+            if (steps <= n || m.stopsAtEnd) {
+                return cubicDist;
+            }
+            double termV = m.speed0 + dn * m.alongAccel + 0.5 * dn * (dn + 1.0) * m.jerk;
+            return cubicDist + termV * static_cast<double>(steps - n);
+        }
+        if (m.accelSteps > 0 && m.alongAccel != 0.0) {
+            int n = std::min(steps, m.accelSteps);
+            double dn = static_cast<double>(n);
+            double grow = 0.5 * dn * (dn + 1.0);
+            if (m.stopsAtEnd) {
+                return m.speed0 * dn + m.alongAccel * grow;
+            }
+            return m.speed0 * steps + m.alongAccel * (grow + dn * static_cast<double>(steps - n));
+        }
+        return m.speed0 * steps;
+    }
+
+    inline double stepSpinDelta(MoverState const& m, int steps) {
+        if (steps <= 0 || m.vrot == 0.0) {
+            return 0.0;
+        }
+        if (m.rotAccelSteps > 0 && m.arot != 0.0) {
+            int n = std::min(steps, m.rotAccelSteps);
+            double dn = static_cast<double>(n);
+            double grow = 0.5 * dn * (dn + 1.0);
+            if (m.rotStopsAtEnd) {
+                return m.vrot * dn + m.arot * grow;
+            }
+            return m.vrot * steps + m.arot * (grow + dn * static_cast<double>(steps - n));
+        }
+        return m.vrot * steps;
+    }
+
+    inline MoverPose stepMoverState(
+        MoverState const& m,
+        int steps,
+        double stepDt = 1.0 / 240.0,
+        double playerDx = 0.0,
+        double playerDy = 0.0
+    ) {
+        if (steps <= 0) {
+            return { m.x, m.y, m.rotX, m.rotY };
+        }
+        constexpr double degToRad = 3.14159265358979323846 / 180.0;
+
+        // Exact active Move / Rotate command prediction (supports all 19 GD EasingStyle curves).
+        if (m.hasRotateCmd || m.moveCmdCount > 0) {
+            double px = m.x;
+            double py = m.y;
+            double rx = m.rotX;
+            double ry = m.rotY;
+
+            if (m.hasRotateCmd) {
+                double dp = easedDelta(
+                    m.rotateCmd.elapsed,
+                    m.rotateCmd.duration,
+                    stepDt,
+                    steps,
+                    m.rotateCmd.easingType,
+                    m.rotateCmd.easingRate
+                );
+                double dDeg = m.rotateCmd.offsetDeg * dp;
+                if (m.rotateCmd.hasCenterPoint) {
+                    double cdx = 0.0;
+                    double cdy = 0.0;
+                    for (int i = 0; i < m.centerMoveCmdCount; ++i) {
+                        auto const& ccmd = m.centerMoveCmds[i];
+                        double cdp = easedDelta(ccmd.elapsed, ccmd.duration, stepDt, steps, ccmd.easingType, ccmd.easingRate);
+                        cdx += ccmd.lockPlayerX ? (playerDx * ccmd.moveModX) : (ccmd.dx * cdp);
+                        cdy += ccmd.lockPlayerY ? (playerDy * ccmd.moveModY) : (ccmd.dy * cdp);
+                    }
+                    double relX = px - m.rotateCmd.centerX;
+                    double relY = py - m.rotateCmd.centerY;
+                    double rad = -dDeg * degToRad;
+                    double cs = std::cos(rad);
+                    double sn = std::sin(rad);
+                    px = m.rotateCmd.centerX + cdx + relX * cs - relY * sn;
+                    py = m.rotateCmd.centerY + cdy + relX * sn + relY * cs;
+                }
+                if (!m.rotateCmd.lockObjectRotation) {
+                    rx += dDeg;
+                    ry += dDeg;
+                }
+            }
+
+            for (int i = 0; i < m.moveCmdCount; ++i) {
+                auto const& cmd = m.moveCmds[i];
+                double dp = easedDelta(cmd.elapsed, cmd.duration, stepDt, steps, cmd.easingType, cmd.easingRate);
+                px += cmd.lockPlayerX ? (playerDx * cmd.moveModX) : (cmd.dx * dp);
+                py += cmd.lockPlayerY ? (playerDy * cmd.moveModY) : (cmd.dy * dp);
+            }
+
+            if (!m.hasRotateCmd && m.vrot != 0.0) {
+                double spun = stepSpinDelta(m, steps);
+                rx += spun;
+                ry += spun;
+            }
+            return { px, py, rx, ry };
+        }
+
+        double px = m.x;
+        double py = m.y;
+        double spun = stepSpinDelta(m, steps);
+        double rx = m.rotX + spun;
+        double ry = m.rotY + spun;
+
+        if (m.hasPivot && std::abs(m.pivotStepDeg) > 1e-4) {
+            double totalDeg = m.pivotStepDeg * steps;
+            if (m.pivotAccelSteps > 0 && m.pivotAccelDeg != 0.0) {
+                int n = std::min(steps, m.pivotAccelSteps);
+                double dn = static_cast<double>(n);
+                double grow = 0.5 * dn * (dn + 1.0);
+                if (m.pivotStopsAtEnd) {
+                    totalDeg = m.pivotStepDeg * dn + m.pivotAccelDeg * grow;
+                }
+                else {
+                    totalDeg = m.pivotStepDeg * steps + m.pivotAccelDeg * (grow + dn * static_cast<double>(steps - n));
+                }
+            }
+            double relX = m.x - m.pivotX;
+            double relY = m.y - m.pivotY;
+            double rad = -totalDeg * degToRad;
+            double cs = std::cos(rad);
+            double sn = std::sin(rad);
+            px = m.pivotX + relX * cs - relY * sn;
+            py = m.pivotY + relX * sn + relY * cs;
+            return { px, py, rx, ry };
+        }
+
+        double dist = step1DDistance(m, steps);
+        if (m.turn != 0.0 && m.speed0 > 1e-6) {
+            double effSteps = dist / m.speed0;
+            std::complex<double> v { m.vx, m.vy };
+            auto rho = std::polar(1.0, m.turn);
+            auto moved = v * rho * (1.0 - std::pow(rho, effSteps)) / (1.0 - rho);
+            px = m.x + moved.real();
+            py = m.y + moved.imag();
+        }
+        else {
+            px = m.x + m.ux * dist;
+            py = m.y + m.uy * dist;
+        }
+        return { px, py, rx, ry };
+    }
+
 }
+
