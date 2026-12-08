@@ -127,7 +127,7 @@ struct Scenario {
     int holdDiesAt = -1, releaseDiesAt = -1;
     int mustPressAt = -1, requirePressBy = -1, contactFrom = -1, shiftedDiesAt = -1, moverAt = -1;
     bool shiftedHoldSurvives = false, shiftedReleaseDies = false, autoOrbWouldSave = false;
-    int uncertainMotionAt = -1, barrierAt = -1, tailBarrierAt = -1;
+    int uncertainMotionAt = -1, barrierAt = -1, tailBarrierAt = -1, advanceBarrierAt = -1;
 } scenario;
 
 void PlayerObject::pushButton(PlayerButton) {
@@ -158,6 +158,7 @@ void moversAfterCollisions(PlayerObject*) {
 }
 void advanceGhost(PlayerObject* p, float dt) {
     if (buf.predictMovers) motionPhases.push_back("player");
+    if (buf.simTick == scenario.advanceBarrierAt) { motionRunUncertain = true; buf.ghostDied = true; }
     p->position.x += dt;
     p->m_isOnGround = buf.simTick >= scenario.groundFrom && buf.simTick < scenario.groundUntil;
     if (scenario.contactFrom >= 0 && buf.simTick >= scenario.contactFrom) p->storage.objects.insert(&orb);
@@ -270,6 +271,10 @@ int main() {
     { SimEnd end; assert(simulate(&layer, &real1, nullptr, false, 0, true, 1, -1, 1, &end) == 0);
       assert(end == SimEnd::StopSearch && !buf.ghostDied && motionPhases.back() == "restore"); } ++passed;
 
+    reset(); buf.predictMovers = true; movers.push_back(1); scenario.advanceBarrierAt = 0;
+    { SimEnd end; assert(simulate(&layer, &real1, nullptr, false, 0, true, 1, -1, 1, &end) == 0);
+      assert(end == SimEnd::StopSearch && !buf.ghostDied && motionPhases.back() == "restore"); } ++passed;
+
     reset(); scenario.dieAt = 70; buf.captureKiller = true;
     assert(plainSimulation() == 70 && buf.baseTouchedDown && buf.baseTouchTick == 9); ++passed;
     reset(); scenario.groundUntil = 40; scenario.dieAt = 70;
@@ -355,6 +360,12 @@ int main() {
         buf.realInput = buf.appliedInput = true; buf.autoRelease = true;
         scenario.holdDiesAt = 3;
     };
+    prepareAuto(); buf.predictMovers = true; scenario.advanceBarrierAt = 0;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased && !buf.ghostDied); ++passed;
+    prepareAuto(); buf.predictMovers = true; scenario.tailBarrierAt = 0;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased && !buf.ghostDied); ++passed;
+    prepareAuto(); buf.predictMovers = true; scenario.tailBarrierAt = 20;
+    tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed; // witnessed hold death, but incomplete release route
     prepareAuto(); scenario.releaseDiesAt = 20;
     tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed;
     prepareAuto(); tryAutoRelease(&layer, &real1);

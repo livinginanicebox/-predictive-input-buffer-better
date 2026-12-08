@@ -19,7 +19,7 @@ Per-step moves accumulate into private group move nodes. Rotation contributions 
 
 The timeline caches collision-time body states. A cached prefix is valid only while every earlier candidate's post-collision queue cursor agrees. At a different crossing tick, reconstruct scalar state, keep the common prefix and discard the old suffix. This is safe only because supported motion has no other candidate-player dependency: player/camera locks and other such dependencies are not passed off as ordinary autonomous actions. Phases, live trigger changes, attempts, time steps and coverage changes invalidate collection. A dead candidate's unexecuted tail cannot be mistaken for an executed tail.
 
-Incoming collection includes decorative centre/trigger dependencies without making every decoration a collision mover. Selection sums overlapping group reach **before** assigning all memberships, so a far object selected by a later group cannot lose an earlier group transform. Cyclic/unbounded dependencies expand collection. Native collision lists are supplemented through an X-bucket index, deduplicated and stably ordered in the opt-in prediction mode; real section tables remain untouched.
+Incoming collection includes decorative centre/trigger dependencies without making every decoration a collision mover. Selection sums overlapping group reach **before** assigning all memberships, so a far object selected by a later group cannot lose an earlier group transform. Cyclic/unbounded dependencies expand collection. Native collision lists are supplemented through an X-bucket index, deduplicated with stable supplementary ordering; native source entries retain their own order and real section tables remain untouched.
 
 ## Confidence and non-goals
 

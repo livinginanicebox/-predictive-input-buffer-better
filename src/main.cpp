@@ -1186,11 +1186,11 @@ namespace {
 
     GameObject* motionCenter(PlayLayer* layer, int group) {
         if (group < 1) return nullptr; // no centre means native spin-in-place
-        if (layer->m_parentGroupsDict) {
-            if (auto* parent = static_cast<GameObject*>(layer->m_parentGroupsDict->objectForKey(group))) return parent;
-        }
         auto* objects = motionGroup(layer, group);
-        return objects && objects->count() == 1 ? static_cast<GameObject*>(objects->objectAtIndex(0)) : nullptr;
+        if (objects && objects->count() == 1) return static_cast<GameObject*>(objects->objectAtIndex(0));
+        if (layer->m_parentGroupsDict)
+            return static_cast<GameObject*>(layer->m_parentGroupsDict->objectForKey(group));
+        return nullptr;
     }
 
     bool motionRelevant(GameObject* object) {
@@ -1238,7 +1238,7 @@ namespace {
             double moveReach = 0.0, radius = 0.0;
             std::vector<std::pair<GameObject*, double>> dependencies;
             std::vector<GameObject*> centers;
-            bool unknown = false;
+            bool unknown = false, repeatReach = false;
         };
         std::vector<GroupInfo> info;
         std::unordered_map<int, MotionIndex> groupIndices;
@@ -1312,6 +1312,7 @@ namespace {
                 if (!a.curve.consistent(nativeEase)) { info[target].unknown = true; continue; }
                 if (a.curve.kind == CommandKind::Rotate) {
                     pivot = motionCenter(layer, native.m_centerGroupID); a.pivot = body(pivot); a.centerKey = native.m_centerGroupID;
+                    if (native.m_centerGroupID > 0 && !pivot) { info[target].unknown = true; continue; }
                 }
             }
             if (motionScene.actions.size() >= Limits::ACTIONS) { motionScene.truncated = true; break; }
@@ -1387,10 +1388,13 @@ namespace {
                         a.curve.degrees = trigger->m_rotationDegrees + 360.f * static_cast<float>(trigger->m_times360);
                         a.curve.lockRotation = trigger->m_lockObjectRotation;
                         supported = supported && trigger->m_rotationTargetID == 0 && !trigger->m_rotateFollowP1 &&
-                            !trigger->m_rotateFollowP2 && a.curve.consistent(nativeEase);
+                            !trigger->m_rotateFollowP2 && (trigger->m_centerGroupID < 1 || pivot) && a.curve.consistent(nativeEase);
                     }
                 }
-                if (supported) describe(a, pivot);
+                if (supported) {
+                    describe(a, pivot);
+                    if (trigger->m_isSpawnTriggered && trigger->m_isMultiTriggered) info[target].repeatReach = true;
+                }
                 else {
                     e.kind = EventKind::Uncertain;
                     if (target != NO_MOTION) { e.children.push_back(target); info[target].moveReach = 1000000.0; }
@@ -1570,7 +1574,7 @@ namespace {
             // Different rotation centres, or repeated spawn activation, can
             // accumulate travel outside a single static orbit. Collection must
             // include their whole collision group, not guess a small circle.
-            if (info[g].centers.size() > 1) value = std::numeric_limits<double>::infinity();
+            if (info[g].centers.size() > 1 || info[g].repeatReach) value = std::numeric_limits<double>::infinity();
             visiting[g] = false; return reaches[g] = value;
         };
         auto nearby = [&](GameObject* object, double extra) {
@@ -1703,8 +1707,8 @@ namespace {
     void queryMovers(CCRect const& rect) {
         nearbyMovers.clear();
         moverSpatial.query(motionBounds(rect), [&](size_t i) { nearbyMovers.push_back(i); });
-        // Native lists are stable by unique ID. Keep supplementary entries stable
-        // too; unordered buckets must not decide overlapping-platform priority.
+        // Keep supplementary entries stable; unordered buckets must not decide
+        // overlapping-platform priority. Native source entries keep their order.
         std::sort(nearbyMovers.begin(), nearbyMovers.end(), [](size_t a, size_t b) {
             int ua = movers[a].object->m_uniqueID, ub = movers[b].object->m_uniqueID;
             return ua != ub ? ua < ub : a < b;
@@ -2357,6 +2361,7 @@ namespace {
                 advanceGhost(buf.ghost2, stepDt);
             }
             releaseAutoClicks();
+            if (motionRunUncertain) { motionAborted = true; break; }
             if (buf.ghostDied) {
                 died = true;
                 break;
@@ -6599,9 +6604,6 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 }
             }
         }
-        if (buf.predictMovers) std::stable_sort(relevant.begin(), relevant.end(), [](GameObject* a, GameObject* b) {
-            return a->m_uniqueID < b->m_uniqueID;
-        });
         GJBaseGameLayer::collisionCheckObjects(player, &relevant, static_cast<int>(relevant.size()), dt);
     }
 
