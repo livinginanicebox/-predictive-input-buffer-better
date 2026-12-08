@@ -116,6 +116,9 @@ std::optional<ManualRoutePrediction> manualRoutePrediction;
 struct { bool active = false; } pending, drift;
 std::chrono::steady_clock::time_point clickStart;
 std::vector<int> movers;
+bool motionRunUncertain = false;
+char const* motionLastIssue = "none";
+std::vector<std::string> motionPhases;
 int restores = 0, saves = 0;
 std::vector<std::pair<double,bool>> liveEvents;
 std::vector<std::pair<int,bool>> ghostEvents;
@@ -124,6 +127,7 @@ struct Scenario {
     int holdDiesAt = -1, releaseDiesAt = -1;
     int mustPressAt = -1, requirePressBy = -1, contactFrom = -1, shiftedDiesAt = -1, moverAt = -1;
     bool shiftedHoldSurvives = false, shiftedReleaseDies = false, autoOrbWouldSave = false;
+    int uncertainMotionAt = -1, barrierAt = -1;
 } scenario;
 
 void PlayerObject::pushButton(PlayerButton) {
@@ -139,14 +143,22 @@ void copyState(PlayerObject* g, PlayerObject* p) { *g = *p; g->storage = *p->m_t
 GameObject* firstContactOrb(PlayerObject* p) { return p && p->m_touchingRings->count() ? &orb : nullptr; }
 Rect coreOf(Rect r) { return r; }
 bool isFlying(PlayerObject* p) { return p && (p->m_isDart || p->m_isBird || p->m_isSwing); }
-void collectMovers(PlayLayer*) {}
-void placeMovers(int) {}
+void collectMovers(PlayLayer*, int horizon) { if (buf.predictMovers) motionPhases.push_back("collect:" + std::to_string(horizon)); }
+void beginMovers() { motionRunUncertain = false; }
+void placeMovers(int step) {
+    motionPhases.push_back(step == 0 ? "restore" : "world");
+    if (step > 0 && buf.simTick == scenario.barrierAt) motionRunUncertain = true;
+}
+void checkMovingCoverage(PlayerObject*, float) { if (buf.simTick == scenario.uncertainMotionAt) motionRunUncertain = true; }
+void moversAfterCollisions(PlayerObject*) { if (buf.predictMovers) motionPhases.push_back("triggers"); }
 void advanceGhost(PlayerObject* p, float dt) {
+    if (buf.predictMovers) motionPhases.push_back("player");
     p->position.x += dt;
     p->m_isOnGround = buf.simTick >= scenario.groundFrom && buf.simTick < scenario.groundUntil;
     if (scenario.contactFrom >= 0 && buf.simTick >= scenario.contactFrom) p->storage.objects.insert(&orb);
 }
 void checkGhost(PlayLayer*, PlayerObject* p, float) {
+    if (buf.predictMovers) motionPhases.push_back("collision");
     bool held = player_input_state::jumpHeld(p);
     if (buf.simTick == scenario.dieAt) buf.ghostDied = true;
     if (buf.simTick == scenario.portalAt) buf.ghostHitPortal = true;
@@ -192,6 +204,7 @@ void reset() {
     ghost2 = {}; ghost2.m_touchingRings = &ghost2.storage;
     layer = {}; level = {}; scenario = {};
     liveEvents.clear(); ghostEvents.clear(); movers.clear(); restores = saves = logs = 0;
+    motionRunUncertain = false; motionPhases.clear();
     clickStart = std::chrono::steady_clock::now();
 }
 void startGuide(std::vector<gdr2::Input> inputs = {{10,1,false,true},{20,1,false,false},{40,1,false,true},{50,1,false,false}}) {
@@ -231,6 +244,23 @@ int plainSimulation(int horizon = 130, int delay = 0, bool down = true) {
 }
 int main() {
     int passed = 0;
+    // Extracted production motion wiring: world before players, triggers once
+    // after BOTH collision passes, and restoration on every early-exit path.
+    reset(); buf.predictMovers = true; movers.push_back(1);
+    { SimEnd end; assert(simulate(&layer, &real1, &real2, true, 0, true, 1, -1, 1, &end) == 1);
+      assert(motionPhases == (std::vector<std::string>{"collect:1", "world", "player", "player", "collision", "collision", "triggers", "restore"})); } ++passed;
+    reset(); buf.predictMovers = true; movers.push_back(1); scenario.barrierAt = 2;
+    { SimEnd end; assert(simulate(&layer, &real1, nullptr, false, 0, true, 20, -1, 20, &end) == 0);
+      assert(end == SimEnd::StopSearch && !buf.ghostDied && !buf.simulating && motionPhases.back() == "restore"); } ++passed;
+    reset(); buf.predictMovers = true; movers.push_back(1); scenario.uncertainMotionAt = 1; scenario.dieAt = 1;
+    { SimEnd end; assert(simulate(&layer, &real1, nullptr, false, 0, true, 20, -1, 20, &end) == 0);
+      assert(end == SimEnd::StopSearch && !buf.ghostDied && motionPhases.back() == "restore"); } ++passed;
+    reset(); buf.predictMovers = true; movers.push_back(1); scenario.dieAt = 1;
+    assert(plainSimulation(20) == 1 && buf.ghostDied && motionPhases.back() == "restore"); ++passed;
+    reset(); buf.predictMovers = true; movers.push_back(1); buf.budgetMs = -1;
+    { SimEnd end; assert(simulate(&layer, &real1, nullptr, false, 0, true, 20, -1, 20, &end) == 0);
+      assert(end == SimEnd::StopSearch && !buf.ghostDied && motionPhases.back() == "restore"); } ++passed;
+
     reset(); scenario.dieAt = 70; buf.captureKiller = true;
     assert(plainSimulation() == 70 && buf.baseTouchedDown && buf.baseTouchTick == 9); ++passed;
     reset(); scenario.groundUntil = 40; scenario.dieAt = 70;

@@ -44,13 +44,16 @@ namespace moving_object_policy {
 
         bool valid() const {
             return std::isfinite(duration) && duration >= 0.0 && std::isfinite(elapsed) && elapsed >= 0.0 &&
-                std::isfinite(rate) && easing >= 0 && easing <= 18 && (frozen || duration > EPSILON);
+                std::isfinite(rate) && easing >= 0 && easing <= 18 && (frozen || duration > EPSILON || nativePrecision);
         }
 
         template <typename Ease>
         double atElapsed(double clock, Ease ease) const {
             if (!valid() || !std::isfinite(clock)) return std::numeric_limits<double>::quiet_NaN();
-            double t = duration > EPSILON ? std::clamp(clock / duration, 0.0, 1.0) : 1.0;
+            // Native zero-duration commands still evaluate f(0) on creation's
+            // skipped update, then finish on the first advancing float clock.
+            double span = nativePrecision ? std::max(duration, static_cast<double>(std::numeric_limits<float>::epsilon())) : duration;
+            double t = span > 0.0 ? std::clamp(clock / span, 0.0, 1.0) : 1.0;
             if (nativePrecision) t = static_cast<float>(t);
             // Bound TIME, not the result. Native back/elastic overshoot, bounce
             // reversals and even an easing's own endpoint rounding are retained.

@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"version": "v2.102.0",
+	"version": "v2.103.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -222,7 +222,7 @@
 		"predict-moving-objects": {
 			"type": "bool",
 			"name": "Predict moving objects (experimental)",
-			"description": "Accounts for moving spikes, blocks and orbs during predictions. Active ordinary move/rotate triggers use GD's own easing styles and rates, including ease in/out, sine, exponential, back, bounce and elastic, and stop at their real endpoints. Other observed motion uses a bounded speed/turn estimate. Future triggers that have not fired, player-follow/area effects, keyframes and complex moving pivots are not fully simulated. Experimental; leave 'Don't buffer near moving objects' off when using this.",
+			"description": "Forecasts moving spikes, blocks, platforms and orbs with a shared tick-by-tick scene: GD easing, overlapping moves/rotations, moving centers and ordinary group Follow chains. Looks ahead through the current trigger queue and simple unremapped spawn/toggle/stop/pause/resume chains without firing real triggers. Spatial filtering and branch-aware caching support dense sections. One-step checks lower confidence after measured motion mismatches; unsupported dependencies or exhausted coverage are not treated as safe. Player/camera locks, area/keyframe/scale effects, remaps, random/event chains and other complex motion still have limits. Experimental; leave 'Don't buffer near moving objects' off to use these forecasts.",
 			"default": false
 		},
 		"robust-saves": {

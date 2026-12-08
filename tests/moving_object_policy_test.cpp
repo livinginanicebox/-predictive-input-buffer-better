@@ -141,7 +141,11 @@ static void timelines() {
     native = {}; native.m_easingType = 99;
     assert(!snapshot(native, ease));
     native = {}; native.m_duration = 0.0;
-    assert(!snapshot(native, ease));
+    native.m_deltaTimeInFloat = 0.f;
+    native.m_currentXOffset = native.m_currentYOffset = 0;
+    native.m_alreadyUpdated = true;
+    command = snapshot(native, ease);
+    assert(command && command->time.value(0, ease) == 0 && command->time.value(0.01, ease) == 1);
     native.m_finished = true;
     command = snapshot(native, ease);
     assert(command && command->translation(999.0) == Vec{});

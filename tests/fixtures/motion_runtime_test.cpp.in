@@ -1,0 +1,363 @@
+// Verbatim production scene collection/placement surrounded by small test doubles.
+// This validates adapter/control flow and restoration, NOT GD's native physics.
+#include "moving_object_policy.hpp"
+#include "moving_scene_policy.hpp"
+#include "moving_object_state.hpp"
+#include <array>
+#include <cassert>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <unordered_set>
+#include <functional>
+
+struct CCPoint { float x = 0, y = 0; bool operator==(CCPoint const&) const = default; };
+struct CCSize { float width = 0, height = 0; bool operator==(CCSize const&) const = default; };
+struct CCRect {
+    CCPoint origin; CCSize size;
+    float getMinX() const { return origin.x; } float getMaxX() const { return origin.x + size.width; }
+    float getMinY() const { return origin.y; } float getMaxY() const { return origin.y + size.height; }
+    bool intersectsRect(CCRect const& b) const { return getMinX() <= b.getMaxX() && getMaxX() >= b.getMinX() && getMinY() <= b.getMaxY() && getMaxY() >= b.getMinY(); }
+    bool operator==(CCRect const&) const = default;
+};
+struct CCObject { virtual ~CCObject() = default; };
+struct CCArray : CCObject {
+    std::vector<CCObject*> objects;
+    unsigned count() const { return static_cast<unsigned>(objects.size()); }
+    CCObject* objectAtIndex(unsigned i) const { return objects.at(i); }
+};
+struct CCDictionary : CCObject {
+    std::map<int, CCObject*> objects;
+    CCObject* objectForKey(int i) { auto it = objects.find(i); return it == objects.end() ? nullptr : it->second; }
+};
+template <typename T> struct CCArrayExt {
+    CCArray* array;
+    explicit CCArrayExt(CCArray* a) : array(a) {}
+    struct Iterator {
+        std::vector<CCObject*>::iterator it;
+        T operator*() const { return static_cast<T>(*it); }
+        Iterator& operator++() { ++it; return *this; }
+        bool operator!=(Iterator const& v) const { return it != v.it; }
+    };
+    static std::vector<CCObject*>& empty() { static std::vector<CCObject*> e; return e; }
+    Iterator begin() { return {(array ? array->objects : empty()).begin()}; }
+    Iterator end() { return {(array ? array->objects : empty()).end()}; }
+};
+template <typename T, typename U> T typeinfo_cast(U* p) { return dynamic_cast<T>(p); }
+struct OBB2D {
+    std::array<CCPoint, 4> m_corners{}, m_positions{}, m_edges{};
+    std::array<double, 2> m_projections{};
+    CCPoint m_center;
+    bool operator==(OBB2D const&) const = default;
+};
+struct GameObject : CCObject {
+    double m_positionX = 0, m_positionY = 0;
+    CCPoint node, m_lastPosition, m_boxOffset, m_startPosition;
+    CCRect m_objectRect;
+    float m_positionXOffset = 0, m_positionYOffset = 0, m_rotationXOffset = 0, m_rotationYOffset = 0, m_unk2A8 = 0, m_unk2B0 = 0;
+    float m_unmodifiedPositionX = 0, m_unmodifiedPositionY = 0, m_startRotationX = 0, m_startRotationY = 0;
+    float rx = 0, ry = 0, width = 30, height = 10;
+    bool m_isDirty = false, m_isObjectPosDirty = false, m_isUnmodifiedPosDirty = false, m_isObjectRectDirty = true, m_isOrientedBoxDirty = true;
+    bool m_isDisabled = false, m_isRotationAligned = false, m_shouldUseOuterOb = false, m_boxOffsetCalculated = true;
+    bool m_isGroupDisabled = false, m_isGroupDisabledTemp = false, m_isNoTouch = false;
+    bool m_canRotateFree = true, m_tempOffsetXRelated = false;
+    bool m_hasGroupParentsString = false, m_hasAreaParent = false, m_isUIObject = false;
+    int m_parentMode = 0, m_enabledGroupsCounter = 1, m_uniqueID = 0, m_objectID = 0, m_objectType = 0;
+    OBB2D box; OBB2D* m_orientedBox = &box;
+    CCPoint getPosition() const { return node; }
+    float getRotationX() const { return rx; } float getRotationY() const { return ry; }
+    void setPosition(CCPoint p) { node = p; m_positionX = p.x; m_positionY = p.y; m_isObjectPosDirty = m_isUnmodifiedPosDirty = m_isObjectRectDirty = true; }
+    void setRotationX(float v) { rx = v; m_rotationXOffset = v - m_startRotationX; m_unk2A8 = v; m_isRotationAligned = v != 0; m_isObjectRectDirty = m_isOrientedBoxDirty = true; }
+    void setRotationY(float v) { ry = v; m_rotationYOffset = v - m_startRotationY; m_unk2B0 = v; m_isObjectRectDirty = m_isOrientedBoxDirty = true; }
+    CCPoint getBoxOffset() { m_boxOffsetCalculated = true; return m_boxOffset; }
+    CCRect getObjectRect() {
+        if (m_isObjectRectDirty) {
+            double angle = rx * moving_object_policy::PI / 180.0;
+            float w = static_cast<float>(std::abs(std::cos(angle)) * width + std::abs(std::sin(angle)) * height);
+            float h = static_cast<float>(std::abs(std::sin(angle)) * width + std::abs(std::cos(angle)) * height);
+            m_objectRect = {{static_cast<float>(m_positionX) + m_boxOffset.x - w / 2, static_cast<float>(m_positionY) + m_boxOffset.y - h / 2}, {w, h}};
+            m_isObjectRectDirty = false;
+        }
+        return m_objectRect;
+    }
+    CCRect getOuterObjectRect() {
+        auto r = getObjectRect();
+        if (m_isOrientedBoxDirty) {
+            box.m_center = {static_cast<float>(m_positionX), static_cast<float>(m_positionY)};
+            box.m_corners[0] = r.origin; box.m_positions[0] = node;
+            box.m_edges[0] = {rx, ry}; box.m_projections = {m_positionX, m_positionY};
+            m_isOrientedBoxDirty = false;
+        }
+        return r;
+    }
+};
+struct EffectGameObject : GameObject {
+    bool m_isColorTrigger = false, m_isMultiTriggered = true, m_activated = false, m_activatedByPlayer1 = false, m_activatedByPlayer2 = false;
+    bool m_isSpawnTriggered = false, m_isTouchTriggered = false, m_isDynamicMode = false, m_targetPlayer1 = false, m_targetPlayer2 = false, m_followCPP = false;
+    bool m_useMoveTarget = false, m_lockToPlayerX = false, m_lockToPlayerY = false, m_lockToCameraX = false, m_lockToCameraY = false;
+    bool m_rotateFollowP1 = false, m_rotateFollowP2 = false, m_lockObjectRotation = false, m_spawnOrdered = false, m_activateGroup = false, m_targetControlID = false;
+    int m_targetGroupID = 0, m_centerGroupID = 0, m_controlID = 0, m_easingType = 0, m_specialTarget = 0, m_rotationTargetID = 0, m_times360 = 0;
+    float m_duration = 1, m_easingRate = 2, m_followXMod = 1, m_followYMod = 1, m_rotationDegrees = 0, m_spawnTriggerDelay = 0;
+    CCPoint m_moveOffset, m_speedStart;
+    EffectGameObject() { m_objectType = 7; }
+};
+struct SpawnTriggerGameObject : EffectGameObject { std::vector<int> m_remapObjects, m_remapKeys; float m_delayRange = 0, m_spawnDelay = 0; };
+struct TriggerControlGameObject : EffectGameObject { int m_customTriggerValue = 0; };
+struct PlayerObject : GameObject { bool m_isSideways = false; float m_playerSpeed = 0.9f; double m_yVelocity = 0; };
+struct GroupCommandObject2 {
+    int m_commandType = 0, m_targetGroupID = 1, m_centerGroupID = 0, m_triggerUniqueID = 0, m_controlID = 0;
+    double m_duration = 1, m_deltaTime = 0, m_currentXOffset = 0, m_currentYOffset = 0, m_easingRate = 2;
+    double m_rotationOffset = 0, m_currentRotateOrTransformValue = 0, m_followXMod = 1, m_followYMod = 1;
+    float m_deltaTimeInFloat = 0; int m_easingType = 0, m_targetPlayer = 0;
+    bool m_disabled = false, m_finished = false, m_alreadyUpdated = false, m_lockObjectRotation = false;
+    bool m_lockToPlayerX = false, m_lockToPlayerY = false, m_lockToCameraX = false, m_lockToCameraY = false, m_lockedInX = false, m_lockedInY = false;
+    CCPoint m_moveOffset;
+};
+struct CCMoveCNode : CCObject {};
+struct SpawnTriggerAction {
+    bool m_finished = false, m_disabled = false, m_spawnOrdered = false;
+    double m_duration = 0, m_deltaTime = 0;
+    int m_targetGroupID = 0, m_triggerUniqueID = 0, m_controlID = 0;
+    GameObject* m_gameObject = nullptr; std::vector<int> m_remapKeys;
+};
+struct GJEffectManager {
+    std::vector<GroupCommandObject2> m_unkVector560;
+    struct Callback { bool m_disabled = false; int m_targetGroupID = 0; std::vector<int> m_remapKeys; };
+    std::vector<Callback> m_unkVector1e0, m_unkVector230;
+    std::map<int, std::vector<Callback>> m_countTriggerActions;
+    struct Timer { bool m_active = false, m_disabled = false; int m_targetGroupID = 0; std::vector<int> m_remapKeys; };
+    std::map<int, Timer> m_timerItemMap;
+    std::vector<bool> m_unkVector438 = std::vector<bool>(10000, true);
+    bool m_unk798 = false;
+    std::vector<SpawnTriggerAction> m_spawnTriggerActions;
+    struct Calc { CCMoveCNode* m_moveNode = nullptr; };
+    std::vector<Calc> m_unkVector708;
+    std::map<int, CCMoveCNode*> m_unkMap618;
+    std::vector<CCMoveCNode*> m_unkVector6c0;
+};
+struct PlayLayer {
+    std::vector<CCArray*> m_groups = std::vector<CCArray*>(10000, nullptr);
+    CCDictionary* m_parentGroupsDict = nullptr; CCDictionary* m_spawnObjects = nullptr;
+    PlayerObject* m_player1 = nullptr; PlayerObject* m_player2 = nullptr; GJEffectManager* m_effectManager = nullptr;
+    struct {
+        bool m_isDualMode = false; int m_currentChannel = 0;
+        std::map<int, int> m_spawnChannelRelated0; std::map<int, bool> m_spawnChannelRelated1;
+        struct Dynamic { int m_targetGroupID = 0; }; std::vector<Dynamic> m_dynamicMoveActions, m_dynamicRotateActions;
+        struct Advanced { bool m_finished = false; int m_group = 0; }; std::vector<Advanced> m_advanceFollowInstances;
+        struct Area { int m_targetID = 0; }; std::vector<Area> m_moveEffectInstances, m_rotateEffectInstances, m_scaleEffectInstances;
+        std::map<int, std::vector<Area>> m_enterEffectInstanceVectors, m_exitEffectInstanceVectors;
+        struct Event { bool m_inactive = false; int m_targetID = 0; std::vector<int> m_remapKeys; };
+        std::map<int, std::vector<Event>> m_gameEventTriggers;
+    } m_gameState;
+};
+struct GameManager { PlayLayer* m_playLayer = nullptr; static GameManager* get() { static GameManager m; return &m; } };
+struct GameToolbox { static float getEasedValue(float t, int style, float rate) { return style == 2 ? std::pow(t, rate) : t; } };
+struct Buffer {
+    bool predictMovers = true, avoidMovers = false, sawMover = false, simulating = false, haveRealRect = false;
+    int simTick = 0; float tickLength = 0.25f, firstStep = 1;
+    CCRect coreRect1, coreRect2;
+    std::unordered_set<GameObject*> simDisabled, harmless;
+} buf;
+constexpr float TICK = 0.25f;
+constexpr size_t WATCH_LIMIT = 4096;
+constexpr int MOVER_TICKS = 120;
+constexpr uint64_t COLLIDING_TYPES = 1ull, INTERACT_TYPES = 2ull, STOP_TYPES = 4ull, SIZE_TYPES = 8ull, GRAVITY_PORTAL_TYPES = 16ull, HAZARD_TYPES = 32ull;
+using Watched = moving_object_policy::History;
+std::unordered_map<GameObject*, Watched> watched;
+int tickCount = 0;
+int st(int v) { return v; }
+bool hasType(uint64_t types, GameObject* o) { return (types & (1ull << o->m_objectType)) != 0; }
+float speedPortalValue(int) { return 0; }
+void invalidateMovingPrediction();
+void verifyMovingPrediction();
+namespace fmt { template <typename... Args> std::string format(char const*, Args const&...) { return "motion diagnostic"; } }
+
+#define near
+#define far
+@MOTION_PRODUCTION@
+#undef near
+#undef far
+
+static bool close(double a, double b, double tol = 0.0002) { return std::abs(a - b) <= tol; }
+struct Fixture {
+    PlayLayer layer; PlayerObject player; GJEffectManager manager; CCDictionary parents, channels;
+    std::vector<std::unique_ptr<CCArray>> arrays;
+    Fixture() {
+        forgetMovingObjects(); buf = {}; tickCount = 1; worldAlreadyAdvanced = false;
+        layer.m_player1 = &player; layer.m_effectManager = &manager; layer.m_parentGroupsDict = &parents; layer.m_spawnObjects = &channels;
+        GameManager::get()->m_playLayer = &layer;
+    }
+    ~Fixture() { forgetMovingObjects(); GameManager::get()->m_playLayer = nullptr; }
+    void group(int id, std::initializer_list<GameObject*> objects) {
+        auto a = std::make_unique<CCArray>(); for (auto* o : objects) a->objects.push_back(o);
+        layer.m_groups[id] = a.get(); arrays.push_back(std::move(a));
+    }
+    void queue(std::initializer_list<GameObject*> objects, int cursor = 0) {
+        auto a = std::make_unique<CCArray>(); for (auto* o : objects) a->objects.push_back(o);
+        channels.objects[0] = a.get(); arrays.push_back(std::move(a)); layer.m_gameState.m_spawnChannelRelated0[0] = cursor;
+    }
+    void collect(int horizon = 130) { collectMovers(&layer, horizon); beginMovers(); }
+    void step(int n, float x = 0) { buf.simTick = n - 1; placeMovers(n); player.setPosition({x, 0}); moversAfterCollisions(&player); }
+};
+int main() {
+    int passed = 0;
+    {
+        Fixture f; GameObject o; o.setPosition({10, 0}); f.group(1, {&o});
+        GroupCommandObject2 a; a.m_moveOffset = {120, 0}; f.manager.m_unkVector560.push_back(a);
+        f.collect(); assert(movers.size() == 1 && motionScene.bounded());
+        auto before = moving_object_state::Geometry<GameObject>(o); auto originalBox = o.box;
+        for (int run = 0; run < 20; ++run) {
+            beginMovers(); f.step(1); assert(close(o.m_positionX, 10.5)); assert(close(o.m_lastPosition.x, 10));
+            f.step(2); assert(close(o.m_positionX, 11)); assert(close(o.m_lastPosition.x, 10.5));
+            o.getOuterObjectRect(); placeMovers(0); assert(o.m_positionX == 10 && o.node.x == 10 && o.box == originalBox);
+            assert(o.m_lastPosition.x == 0 && !o.m_isOrientedBoxDirty);
+        }
+        assert(motionTimeline.worldSteps == 2 && motionTimeline.cacheHits == 38); (void)before; ++passed;
+    }
+    {
+        Fixture f; GameObject o, pivot; o.setPosition({10, 0}); pivot.m_objectType = 7;
+        f.group(1, {&o}); f.group(2, {&pivot});
+        GroupCommandObject2 m; m.m_moveOffset = {4, 0};
+        GroupCommandObject2 r; r.m_commandType = 1; r.m_centerGroupID = 2; r.m_rotationOffset = 180;
+        f.manager.m_unkVector560 = {m, r}; buf.tickLength = 30; // 0.5 s steps for an easily inspected test
+        f.collect(); f.step(1); assert(close(o.m_positionX, 2) && close(o.m_positionY, -10));
+        f.step(2); assert(close(o.m_positionX, -8) && close(o.m_positionY, -2));
+        placeMovers(0); assert(o.rx == 0 && o.ry == 0 && o.m_rotationXOffset == 0 && o.m_unk2A8 == 0); ++passed;
+    }
+    {
+        Fixture f; GameObject o, parent, other; o.setPosition({10, 0}); parent.setPosition({5, 0});
+        f.group(1, {&o, &other}); f.group(2, {&other}); f.parents.objects[2] = &parent;
+        assert(motionCenter(&f.layer, 2) == &parent && motionCenter(&f.layer, 0) == nullptr);
+        GroupCommandObject2 r; r.m_commandType = 1; r.m_rotationOffset = 90; f.manager.m_unkVector560 = {r};
+        buf.tickLength = 60; f.collect(); f.step(1); assert(close(o.m_positionX, 10) && close(o.m_positionY, 0) && close(o.rx, 90)); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        EffectGameObject old, trigger; old.m_objectID = trigger.m_objectID = 901; old.m_targetGroupID = trigger.m_targetGroupID = 1;
+        old.m_moveOffset = {500, 0}; trigger.m_moveOffset = {240, 0}; trigger.m_speedStart = {2, 0};
+        f.queue({&old, &trigger}, 1); f.collect();
+        f.step(1, 1); assert(o.m_positionX == 0); f.step(2, 2); assert(o.m_positionX == 0);
+        f.step(3, 3); assert(o.m_positionX == 0); f.step(4, 4); assert(close(o.m_positionX, 1));
+        placeMovers(0); assert(f.layer.m_gameState.m_spawnChannelRelated0[0] == 1 && !trigger.m_activated);
+        beginMovers(); f.step(1, 2); f.step(2, 3); f.step(3, 4); assert(close(o.m_positionX, 1)); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        EffectGameObject move; move.m_objectID = 901; move.m_targetGroupID = 1; move.m_moveOffset = {240, 0}; move.m_isSpawnTriggered = true;
+        SpawnTriggerGameObject spawn; spawn.m_objectID = 1268; spawn.m_targetGroupID = 2; spawn.m_spawnDelay = 0.01f;
+        f.group(2, {&move}); f.queue({&spawn}); f.collect();
+        for (int i = 1; i <= 8; ++i) f.step(i, static_cast<float>(i));
+        assert(o.m_positionX > 0 && !move.m_activated && f.manager.m_unkVector560.empty() && f.manager.m_spawnTriggerActions.empty()); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        GroupCommandObject2 a; a.m_commandType = 4; f.manager.m_unkVector560 = {a};
+        f.collect(); f.step(1); checkMovingCoverage(&f.player, TICK); assert(motionRunUncertain);
+        placeMovers(0); worldAlreadyAdvanced = true; invalidateMovingPrediction(); f.collect(); f.step(1);
+        checkMovingCoverage(&f.player, TICK); assert(!motionRunUncertain); // actual current pose, not a future guess
+        f.step(2); checkMovingCoverage(&f.player, TICK); assert(motionRunUncertain); ++passed;
+    }
+    {
+        Fixture f; GameObject o; o.setPosition({5000, 0}); f.group(1, {&o});
+        GroupCommandObject2 a; a.m_moveOffset = {-5000, 0}; f.manager.m_unkVector560 = {a};
+        f.collect(); assert(moverIndices.contains(&o));
+        for (int i = 1; i <= 240; ++i) f.step(i);
+        queryMovers({{-20, -20}, {40, 40}}); assert(!nearbyMovers.empty()); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        GroupCommandObject2 a; a.m_moveOffset = {240, 0}; a.m_alreadyUpdated = true; f.manager.m_unkVector560 = {a};
+        f.collect(); f.step(1); assert(o.m_positionX == 0); placeMovers(0);
+        buf.firstStep = 0.2f; f.collect(); f.step(1); assert(o.m_positionX == 0); f.step(2); assert(close(o.m_positionX, 1));
+        placeMovers(0); a.m_alreadyUpdated = false; f.manager.m_unkVector560 = {a}; invalidateMovingPrediction(); f.collect();
+        f.step(1); assert(close(o.m_positionX, 0.2)); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        GroupCommandObject2 a; a.m_commandType = 1; a.m_rotationOffset = 90; f.manager.m_unkVector560 = {a};
+        auto original = o.getObjectRect(); buf.tickLength = 60;
+        auto predicted = movingRectAfter(&o, 1.0);
+        assert(close(predicted.size.width, original.size.height) && close(predicted.size.height, original.size.width));
+        assert(o.rx == 0 && o.m_rotationXOffset == 0 && o.getObjectRect() == original); ++passed;
+    }
+    {
+        Fixture f; GameObject o, center; center.m_objectType = 7; f.group(1, {&o}); f.group(2, {&center});
+        GroupCommandObject2 r; r.m_commandType = 1; r.m_centerGroupID = 2; r.m_rotationOffset = 90;
+        f.manager.m_unkVector560 = {r}; watchObject(&center, false); ++tickCount; center.setPosition({1, 0}); updateWatched();
+        f.collect(); auto index = movers[moverIndices.at(&o)].body;
+        f.step(1); assert(!motionTimeline.current()->bodies[index].certain); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o}); GroupCommandObject2 a; a.m_moveOffset = {240, 0}; f.manager.m_unkVector560 = {a};
+        buf.predictMovers = false; f.collect(); assert(movers.empty());
+        buf.predictMovers = true; f.collect(); f.step(1); assert(close(o.m_positionX, 1));
+        placeMovers(0); forgetMovingObjects(); assert(movers.empty() && watched.empty() && motionScene.actions.empty()); ++passed;
+    }
+    {
+        Fixture f; GameObject o, pivot; o.setPosition({10, 0}); o.m_boxOffset = {3, 4}; pivot.m_boxOffset = {7, 8}; pivot.m_objectType = 7;
+        f.group(1, {&o}); f.group(2, {&pivot}); GroupCommandObject2 a;
+        a.m_commandType = 1; a.m_centerGroupID = 2; a.m_rotationOffset = 90; f.manager.m_unkVector560 = {a};
+        buf.tickLength = 60; f.collect(); f.step(1);
+        assert(close(o.m_positionX, 0) && close(o.m_positionY, -10)); // native position, NOT box centre
+        assert(close(o.getObjectRect().origin.x, -2) && close(o.getObjectRect().origin.y, -21)); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o}); GroupCommandObject2 a;
+        a.m_moveOffset = {240, 0}; f.manager.m_unkVector560 = {a}; worldAlreadyAdvanced = true;
+        f.collect(); assert(motionExpected.contains(&o));
+        o.setPosition({2, 0}); ++tickCount; updateWatched(); // actual world disagrees with its 1-unit probe
+        assert(motionMismatches == 1 && motionVerification.at(&o).suspect(tickCount));
+        a.m_deltaTimeInFloat = TICK / 60.f; a.m_currentXOffset = 1;
+        f.manager.m_unkVector560 = {a}; f.collect();
+        auto index = movers[moverIndices.at(&o)].body; assert(motionScene.bodies[index].uncertain);
+        forgetMovingObjects(); assert(motionExpected.empty() && motionVerification.empty() && motionMismatches == 0); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o}); GroupCommandObject2 a;
+        a.m_moveOffset = {240, 0}; f.manager.m_unkVector560 = {a}; worldAlreadyAdvanced = true;
+        f.collect(); ++tickCount; buf.tickLength = TICK / 2; o.setPosition({2, 0}); updateWatched();
+        assert(motionMismatches == 0 && motionExpected.empty()); ++passed; // not a comparable clock
+    }
+    {
+        Fixture f; EffectGameObject camera, unknown; camera.m_objectID = 1914; unknown.m_objectID = 1935;
+        camera.m_speedStart = {1, 0}; unknown.m_speedStart = {2, 0}; f.queue({&camera, &unknown}); f.collect();
+        f.step(1, 1); assert(!motionRunUncertain);
+        f.step(2, 2); assert(motionRunUncertain && !motionTimeline.coveredAfterCollisions()); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        EffectGameObject touch; touch.m_objectID = 901; touch.m_targetGroupID = 1; touch.m_moveOffset = {240, 0};
+        touch.m_isTouchTriggered = true; touch.m_activated = true; touch.m_speedStart = {200, 0}; f.queue({&touch});
+        f.collect(); f.step(1, 0); f.step(2, 0); assert(o.m_positionX == 0 && !motionRunUncertain); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        EffectGameObject move; move.m_objectID = 901; move.m_targetGroupID = 1; move.m_moveOffset = {240, 0}; move.m_isSpawnTriggered = true;
+        f.group(2, {&move}); GJEffectManager::Callback touch; touch.m_targetGroupID = 2; f.manager.m_unkVector1e0.push_back(touch);
+        f.collect(); auto index = movers[moverIndices.at(&o)].body; assert(motionScene.bodies[index].uncertain); ++passed;
+    }
+    {
+        Fixture f; GameObject o; o.setPosition({-10000, 0}); f.group(1, {&o}); f.group(2, {&o});
+        GroupCommandObject2 a; a.m_moveOffset = {2400, 0}; auto b = a; b.m_targetGroupID = 2;
+        f.manager.m_unkVector560 = {a, b}; f.collect();
+        assert(moverIndices.contains(&o)); // each group alone would be too far; their combined reach isn't
+        assert(motionScene.groups[0].members.size() == 1 && motionScene.groups[1].members.size() == 1);
+        f.step(1); assert(close(o.m_positionX, -9980, 0.001)); placeMovers(0); ++passed;
+    }
+    {
+        Fixture f; GameObject o; o.setPosition({10000000, 0}); f.group(1, {&o});
+        GroupCommandObject2 a; a.m_lockToPlayerX = true; f.manager.m_unkVector560 = {a};
+        f.collect(); assert(moverIndices.contains(&o)); f.step(1);
+        checkMovingCoverage(&f.player, TICK); assert(motionRunUncertain); // an unknown future is not bounded by its guessed local pose
+        placeMovers(0); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        EffectGameObject move; move.m_objectID = 901; move.m_targetGroupID = 1; move.m_moveOffset = {240, 0}; move.m_isGroupDisabledTemp = true;
+        f.queue({&move}); f.collect();
+        for (int i = 1; i <= 4; ++i) f.step(i, 10);
+        assert(o.m_positionX == 0); placeMovers(0); ++passed;
+    }
+    std::cout << "motion adapter regressions: " << passed << " scenarios passed\n";
+}

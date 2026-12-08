@@ -1,4 +1,4 @@
-// Click Before Frames v2.102 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.103 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -28,6 +28,8 @@
 #include "attempt_state.hpp"
 #include "level_memory_policy.hpp"
 #include "moving_object_policy.hpp"
+#include "moving_scene_policy.hpp"
+#include "moving_object_state.hpp"
 #include "gdr2_reader.hpp"
 #include "replay_guide_policy.hpp"
 #include "route_safety_policy.hpp"
@@ -35,6 +37,17 @@
 #include <Geode/binding/GameToolbox.hpp>
 #include <Geode/binding/GJEffectManager.hpp>
 #include <Geode/binding/GroupCommandObject2.hpp>
+#include <Geode/binding/SpawnTriggerGameObject.hpp>
+#include <Geode/binding/TriggerControlGameObject.hpp>
+#include <Geode/binding/CCMoveCNode.hpp>
+#include <Geode/binding/OBB2D.hpp>
+#include <Geode/binding/SpawnTriggerAction.hpp>
+#include <Geode/binding/DynamicMoveCalculation.hpp>
+#include <Geode/binding/TouchToggleAction.hpp>
+#include <Geode/binding/CollisionTriggerAction.hpp>
+#include <Geode/binding/CountTriggerAction.hpp>
+#include <Geode/binding/TimerItem.hpp>
+#include <Geode/binding/EventTriggerInstance.hpp>
 #include <Geode/modify/CCCircleWave.hpp>
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
 #include <Geode/modify/EffectGameObject.hpp>
@@ -400,6 +413,8 @@ namespace {
     void invalidateMovingPrediction();
     void clearMovingPrediction();
     void forgetMovingObjects();
+    void verifyMovingPrediction();
+    std::string movingPredictionStatus();
 
     bool gameHasFocus() {
         DWORD process = 0;
@@ -704,6 +719,7 @@ namespace {
         text += fmt::format("auto-release: wave {} robot {} dash {} normal runs {} window {} | movers: avoid {} predict {}\n",
             buf.autoRelease, buf.robotAutoRelease, buf.dashAutoRelease, buf.autoNormalRuns, buf.autoWindow, buf.avoidMovers,
             buf.predictMovers);
+        text += movingPredictionStatus();
         text += fmt::format("manual route {} | correction quiet {}t | canceled ground hold {}\n",
             buf.manualRoute, buf.correctionQuiet, buf.manualGroundBlocked);
         text += fmt::format("GDR2: loaded {} armed {} running {} offset {} clock {} | {}\n",
@@ -1071,6 +1087,7 @@ namespace {
     std::vector<GameObject*> movingNow;
 
     void updateWatched() {
+        verifyMovingPrediction();
         movingNow.clear();
         double px = 0.0, px2 = 0.0;
         bool prune = false;
@@ -1093,64 +1110,85 @@ namespace {
         invalidateMovingPrediction();
     }
 
-    // Native easing is sampled once per action/tick, shared by all target objects
-    // and all candidate input runs. The level's action manager is NEVER advanced.
-    struct MotionCommand {
-        moving_object_policy::ProgressCache progress;
-        GameObject* pivot = nullptr;
-    };
+    // Scalar scene snapshots and prefix caching are shared by candidate inputs.
+    // Native geometry is only borrowed for collision checks, then restored as a
+    // transaction. Neither this path nor the policy can step a live action manager.
+    using MotionIndex = moving_scene_policy::Index;
+    constexpr MotionIndex NO_MOTION = moving_scene_policy::NONE;
     struct Mover {
         GameObject* object;
-        CCPoint nodePosition;
+        moving_object_state::Geometry<GameObject> geometry;
         CCRect originalRect;
-        moving_object_policy::Trajectory path;
+        MotionIndex body;
     };
     std::vector<Mover> movers;
     std::unordered_map<GameObject*, size_t> moverIndices;
     std::unordered_set<GameObject*> checkedMovers;
-    std::vector<MotionCommand> motionCommands;
-    size_t cachedMotionValues = 0;
-    int motionTick = -1;
+    moving_scene_policy::Scene motionScene;
+    moving_scene_policy::Timeline motionTimeline;
+    moving_scene_policy::SpatialIndex moverSpatial;
+    std::vector<size_t> nearbyMovers;
+    int motionTick = -1, motionHorizon = 0;
     float motionPhase = 1.f, motionStep = TICK;
-    bool motionDirty = true;
-    bool worldAlreadyAdvanced = false;
-    bool motionWorldAdvanced = false;
+    bool motionDirty = true, motionRunUncertain = false;
+    bool worldAlreadyAdvanced = false, motionWorldAdvanced = false;
     PlayLayer* motionLayer = nullptr;
+    struct MotionExpected { moving_object_policy::Pose pose; int tick; float step; };
+    std::unordered_map<GameObject*, MotionExpected> motionExpected;
+    std::unordered_map<GameObject*, moving_scene_policy::Verification> motionVerification;
+    size_t motionMismatches = 0;
+    char const* motionLastIssue = "none";
+
+    void verifyMovingPrediction() {
+        if (buf.simulating) return;
+        for (auto const& [object, expected] : motionExpected) {
+            if (tickCount != expected.tick + 1 || expected.step != buf.tickLength) continue;
+            if (motionVerification.size() >= moving_scene_policy::Limits::BODIES && !motionVerification.contains(object)) continue;
+            auto& verification = motionVerification[object];
+            if (!verification.observe(expected.pose, motionPose(object), tickCount, st(12))) ++motionMismatches;
+        }
+        motionExpected.clear();
+    }
+
+    std::string movingPredictionStatus() {
+        size_t uncertain = 0;
+        for (auto const& b : motionScene.bodies) uncertain += b.uncertain ? 1 : 0;
+        return fmt::format("motion scene: {} colliders, {} bodies, {} actions, {} events, {} pending | uncertain {} capped {} | cache {} hits {} branches {} | measured mismatches {} | last stop: {}\n",
+            movers.size(), motionScene.bodies.size(), motionScene.actions.size(), motionScene.events.size(), motionScene.pending.size(),
+            uncertain, motionScene.truncated, motionTimeline.cachedFrames(), motionTimeline.cacheHits, motionTimeline.rebuilds,
+            motionMismatches, motionLastIssue);
+    }
 
     void invalidateMovingPrediction() { motionDirty = true; }
 
     void clearMovingPrediction() {
-        movers.clear();
-        moverIndices.clear();
-        checkedMovers.clear();
-        motionCommands.clear();
-        cachedMotionValues = 0;
-        motionLayer = nullptr;
-        motionTick = -1;
-        motionDirty = true;
+        movers.clear(); moverIndices.clear(); checkedMovers.clear(); nearbyMovers.clear();
+        motionScene = {}; motionTimeline = {}; moverSpatial = {};
+        motionLayer = nullptr; motionTick = -1; motionHorizon = 0;
+        motionDirty = true; motionRunUncertain = false;
     }
 
     void forgetMovingObjects() {
-        watched.clear();
-        movingNow.clear();
-        clearMovingPrediction();
+        watched.clear(); movingNow.clear(); clearMovingPrediction();
+        motionExpected.clear(); motionVerification.clear(); motionMismatches = 0; motionLastIssue = "none";
     }
 
     double nativeEase(double time, int style, double rate) {
         return GameToolbox::getEasedValue(static_cast<float>(time), style, static_cast<float>(rate));
     }
 
-    // Read the already-built group table. getGroup/getOptimizedGroup may allocate
-    // missing groups, which is inappropriate for a speculative ghost prediction.
+    // Read the already-built table: getGroup/getOptimizedGroup can allocate.
     CCArray* motionGroup(PlayLayer* layer, int group) {
         return group > 0 && static_cast<size_t>(group) < layer->m_groups.size() ? layer->m_groups[group] : nullptr;
     }
 
-    GameObject* motionCenter(PlayLayer* layer, int group, int fallback) {
-        if (group < 1) group = fallback;
+    GameObject* motionCenter(PlayLayer* layer, int group) {
+        if (group < 1) return nullptr; // no centre means native spin-in-place
+        if (layer->m_parentGroupsDict) {
+            if (auto* parent = static_cast<GameObject*>(layer->m_parentGroupsDict->objectForKey(group))) return parent;
+        }
         auto* objects = motionGroup(layer, group);
-        if (objects && objects->count() == 1) return static_cast<GameObject*>(objects->objectAtIndex(0));
-        return layer->m_parentGroupsDict ? static_cast<GameObject*>(layer->m_parentGroupsDict->objectForKey(group)) : nullptr;
+        return objects && objects->count() == 1 ? static_cast<GameObject*>(objects->objectAtIndex(0)) : nullptr;
     }
 
     bool motionRelevant(GameObject* object) {
@@ -1158,197 +1196,557 @@ namespace {
             speedPortalValue(object->m_objectID) > 0.f);
     }
 
-    void collectMovers(PlayLayer* layer) {
-        if (!buf.predictMovers || !layer) {
-            clearMovingPrediction();
-            return;
-        }
-        if (!motionDirty && motionTick == tickCount && motionLayer == layer &&
+    bool visualMotionTrigger(EffectGameObject* object) {
+        if (object->m_isColorTrigger) return true;
+        int id = object->m_objectID;
+        bool shader = id >= 2904 && id <= 2924 && id != 2906 && id != 2908 && id != 2918;
+        // Camera-only effects cannot move a world collider except through the
+        // camera locks already classified as unsupported. Do not stop coverage
+        // at every decoration/audio/zoom trigger in a dense modern level.
+        bool camera = id == 1913 || id == 1914 || id == 1916 || id == 2015 || id == 2016 || id == 2062 || id == 2901 || id == 2925;
+        bool enterVisual = (id >= 22 && id <= 34) || (id >= 55 && id <= 59) || id == 1915 || id == 3020 || id == 3021;
+        bool audio = id == 1934 || id == 3602 || id == 3603 || id == 3605 || id == 3642;
+        return shader || camera || enterVisual || audio || id == 1006 || id == 1007 || id == 1520 || id == 1585 ||
+            id == 1612 || id == 1613 || id == 1818 || id == 1819 || id == 2903 || id == 2999 ||
+            id == 3009 || id == 3010 || id == 3014 || id == 3015 || id == 3029 || id == 3030 || id == 3031 ||
+            id == 3606 || id == 3608 || id == 3612 || id == 3662;
+    }
+
+    void collectMovers(PlayLayer* layer, int horizon = 0) {
+        using namespace moving_scene_policy;
+        if (!buf.predictMovers || !layer) { clearMovingPrediction(); return; }
+        int coverage = 512;
+        while (coverage < std::min(horizon, Limits::STEPS)) coverage *= 2;
+        if (!motionDirty && motionTick == tickCount && motionLayer == layer && motionHorizon >= coverage &&
             motionPhase == buf.firstStep && motionStep == buf.tickLength && motionWorldAdvanced == worldAlreadyAdvanced) return;
         clearMovingPrediction();
-        motionTick = tickCount;
-        motionLayer = layer;
-        motionPhase = buf.firstStep;
-        motionStep = buf.tickLength;
-        motionWorldAdvanced = worldAlreadyAdvanced;
-        motionDirty = false;
+        motionTick = tickCount; motionLayer = layer; motionHorizon = coverage;
+        motionPhase = buf.firstStep; motionStep = buf.tickLength; motionWorldAdvanced = worldAlreadyAdvanced; motionDirty = false;
+        auto* manager = layer->m_effectManager;
+        if (!manager) { motionScene.truncated = true; motionTimeline.reset(motionScene, {motionStep / 60.0, motionPhase, motionWorldAdvanced}); return; }
+        motionScene.replaceRotation = manager->m_unk798;
+        motionScene.vertical = layer->m_player1 && layer->m_player1->m_isSideways;
+        auto channel = layer->m_gameState.m_currentChannel;
+        if (auto it = layer->m_gameState.m_spawnChannelRelated1.find(channel); it != layer->m_gameState.m_spawnChannelRelated1.end())
+            motionScene.reverse = it->second;
 
-        struct Group {
-            std::vector<size_t> commands;
-            bool unsupported = false;
-            double reach = 0.0;
+        struct GroupInfo {
+            int id = 0;
+            double moveReach = 0.0, radius = 0.0;
+            std::vector<std::pair<GameObject*, double>> dependencies;
+            std::vector<GameObject*> centers;
+            bool unknown = false;
         };
-        struct Candidate {
-            std::vector<size_t> commands;
-            bool unsupported = false;
+        std::vector<GroupInfo> info;
+        std::unordered_map<int, MotionIndex> groupIndices;
+        std::unordered_map<GameObject*, MotionIndex> bodyIndices, eventIndices;
+        std::vector<GameObject*> bodies;
+        auto group = [&](int id) -> MotionIndex {
+            if (id < 1 || id >= 10000) return NO_MOTION;
+            if (auto it = groupIndices.find(id); it != groupIndices.end()) return it->second;
+            if (info.size() >= Limits::GROUPS) { motionScene.truncated = true; return NO_MOTION; }
+            MotionIndex index = info.size(); groupIndices.emplace(id, index);
+            GroupInfo g; g.id = id; info.push_back(std::move(g));
+            Group model;
+            if (static_cast<size_t>(id) < manager->m_unkVector438.size()) model.enabled = manager->m_unkVector438[id];
+            motionScene.groups.push_back(std::move(model));
+            return index;
         };
-        std::unordered_map<int, Group> groups;
-        std::unordered_map<GameObject*, Candidate> candidates;
-        if (auto* manager = layer->m_effectManager) {
-            // This is the command storage also saved/restored by GD checkpoints.
-            // Copy scalar state only; retain no pointers into the live vector.
-            for (auto const& action : manager->m_unkVector560) {
-                if (!motionGroup(layer, action.m_targetGroupID)) continue;
-                auto& group = groups[action.m_targetGroupID];
-                auto command = moving_object_policy::snapshot(action, nativeEase);
-                if (!command || motionCommands.size() >= 2048) {
-                    group.unsupported = true;
-                    continue;
-                }
-                GameObject* pivot = command->kind == moving_object_policy::CommandKind::Rotate
-                    ? motionCenter(layer, action.m_centerGroupID, action.m_targetGroupID) : nullptr;
-                if (command->kind == moving_object_policy::CommandKind::Rotate && !pivot) {
-                    group.unsupported = true;
-                    continue;
-                }
-                group.commands.push_back(motionCommands.size());
-                group.reach += std::min(1000000.0, command->offset.length() * 2.0);
-                motionCommands.push_back({{*command, {}}, pivot});
+        auto body = [&](GameObject* object) -> MotionIndex {
+            if (!object || object == layer->m_player1 || object == layer->m_player2) return NO_MOTION;
+            if (auto it = bodyIndices.find(object); it != bodyIndices.end()) return it->second;
+            if (bodies.size() >= Limits::BODIES) { motionScene.truncated = true; return NO_MOTION; }
+            Body b; b.base = motionPose(object);
+            if (!b.base.finite()) { motionScene.truncated = true; return NO_MOTION; }
+            b.lastPosition = {object->m_lastPosition.x, object->m_lastPosition.y};
+            // m_positionX/Y are native positions, NOT hitbox centres. Only
+            // area offsets are removed by native centred transforms; GD's own
+            // rect/OBB getters apply any asymmetric box offset after placement.
+            b.transformOffset = {object->m_positionXOffset, object->m_positionYOffset};
+            b.enabledCounter = object->m_enabledGroupsCounter; b.disabled = object->m_isGroupDisabled;
+            b.temporarilyDisabled = object->m_isGroupDisabledTemp;
+            b.ownRotation = object->m_canRotateFree; b.lockX = object->m_tempOffsetXRelated;
+            b.uncertain = object->m_hasGroupParentsString || object->m_hasAreaParent || object->m_parentMode != 0 || object->m_isUIObject;
+            if (auto it = watched.find(object); it != watched.end() && tickCount - it->second.lastTick <= 1)
+                b.observed = moving_object_policy::Forecast::from(it->second);
+            MotionIndex index = bodies.size(); bodies.push_back(object); bodyIndices.emplace(object, index);
+            motionScene.bodies.push_back(b); return index;
+        };
+        auto describe = [&](Action const& a, GameObject* pivot) {
+            if (a.target == NO_MOTION) return;
+            if (a.follow) info[a.target].dependencies.emplace_back(pivot, std::max(std::abs(a.followMod.x), std::abs(a.followMod.y)));
+            else if (a.curve.kind == CommandKind::Move) info[a.target].moveReach += a.curve.offset.length() * 2.0;
+            else if (pivot) {
+                info[a.target].centers.push_back(pivot);
+                info[a.target].dependencies.emplace_back(pivot, 2.0);
             }
-        }
-        // These actions depend on future player/area state, not just elapsed
-        // time. Never silently replace a compound motion with its move component.
-        auto unsupportedGroup = [&](int id) {
-            if (motionGroup(layer, id)) groups[id].unsupported = true;
         };
-        for (auto const& action : layer->m_gameState.m_dynamicMoveActions) unsupportedGroup(action.m_targetGroupID);
-        for (auto const& action : layer->m_gameState.m_dynamicRotateActions) unsupportedGroup(action.m_targetGroupID);
-        for (auto const& action : layer->m_gameState.m_advanceFollowInstances) {
-            if (!action.m_finished) unsupportedGroup(action.m_group);
-        }
-        for (auto const* actions : {&layer->m_gameState.m_moveEffectInstances,
-                &layer->m_gameState.m_rotateEffectInstances, &layer->m_gameState.m_scaleEffectInstances}) {
-            for (auto const& action : *actions) unsupportedGroup(action.m_targetID);
-        }
-        auto active = [&](size_t index) {
-            auto const& command = motionCommands[index].progress.command;
-            return !command.time.frozen && (command.offset.length() > moving_object_policy::EPSILON ||
-                std::abs(command.degrees) > moving_object_policy::EPSILON);
+        auto unknown = [&](int id) {
+            auto g = group(id); if (g != NO_MOTION) info[g].unknown = true;
         };
-        std::unordered_set<GameObject*> movingCenters, pivotObjects;
-        for (auto const& command : motionCommands) {
-            if (command.pivot) pivotObjects.insert(command.pivot);
+        // Live active commands: no pointers into the vector survive collection.
+        std::unordered_set<MotionIndex> liveTargets;
+        for (auto const& native : manager->m_unkVector560) {
+            auto target = group(native.m_targetGroupID);
+            if (target == NO_MOTION) continue;
+            liveTargets.insert(target);
+            if (native.m_finished) continue;
+            Action a; a.target = target; a.source = native.m_triggerUniqueID; a.control = native.m_controlID;
+            a.paused = native.m_disabled;
+            GameObject* pivot = nullptr;
+            if (native.m_commandType == 2) {
+                a.follow = true; a.followMod = {native.m_followXMod, native.m_followYMod};
+                a.followDuration = native.m_duration; a.followElapsed = native.m_deltaTimeInFloat;
+                a.curve.skipFirstStep = native.m_alreadyUpdated;
+                pivot = motionCenter(layer, native.m_centerGroupID); a.pivot = body(pivot); a.centerKey = native.m_centerGroupID;
+                if (!pivot || !a.followMod.finite() || !std::isfinite(a.followDuration) || a.followDuration < -1.0 ||
+                    !std::isfinite(a.followElapsed) || a.followElapsed < 0.0) { info[target].unknown = true; continue; }
+            }
+            else {
+                auto curve = moving_object_policy::snapshot(native, nativeEase);
+                if (!curve) { info[target].unknown = true; continue; }
+                a.curve = *curve; a.curve.time.frozen = false;
+                if (!a.curve.consistent(nativeEase)) { info[target].unknown = true; continue; }
+                if (a.curve.kind == CommandKind::Rotate) {
+                    pivot = motionCenter(layer, native.m_centerGroupID); a.pivot = body(pivot); a.centerKey = native.m_centerGroupID;
+                }
+            }
+            if (motionScene.actions.size() >= Limits::ACTIONS) { motionScene.truncated = true; break; }
+            describe(a, pivot); motionScene.actions.push_back(a);
         }
-        auto nearby = [&](GameObject* object, double reach) {
-            if (!motionRelevant(object) || object == layer->m_player1 || object == layer->m_player2) return false;
-            double x = object->m_positionX;
-            return !layer->m_player1 || std::abs(x - layer->m_player1->getPosition().x) <= 1600.0 + reach ||
-                (layer->m_gameState.m_isDualMode && layer->m_player2 &&
-                    std::abs(x - layer->m_player2->getPosition().x) <= 1600.0 + reach);
+        // Player/camera/dynamic/area/keyframe dependencies are not disguised as
+        // exact ordinary motion merely because another supported command overlaps.
+        for (auto const& a : layer->m_gameState.m_dynamicMoveActions) unknown(a.m_targetGroupID);
+        for (auto const& a : layer->m_gameState.m_dynamicRotateActions) unknown(a.m_targetGroupID);
+        for (auto const& a : layer->m_gameState.m_advanceFollowInstances) if (!a.m_finished) unknown(a.m_group);
+        for (auto const* actions : {&layer->m_gameState.m_moveEffectInstances, &layer->m_gameState.m_rotateEffectInstances,
+                &layer->m_gameState.m_scaleEffectInstances}) for (auto const& a : *actions) unknown(a.m_targetID);
+        for (auto const& a : manager->m_unkVector708) {
+            for (auto const& [id, node] : manager->m_unkMap618) if (node == a.m_moveNode) unknown(id);
+        }
+
+        // A bounded trigger graph. The native channel cursor and queue order are
+        // preserved; pure spawn chains use private timers and never call GD.
+        std::function<MotionIndex(EffectGameObject*, int)> event;
+        std::function<std::vector<MotionIndex>(int, int)> spawnMembers;
+        auto appendEvent = [&](Event e) -> MotionIndex {
+            if (motionScene.events.size() >= Limits::EVENTS) { motionScene.truncated = true; return NO_MOTION; }
+            MotionIndex i = motionScene.events.size(); motionScene.events.push_back(std::move(e)); return i;
         };
-        for (auto const& [id, group] : groups) {
-            for (auto* object : CCArrayExt<GameObject*>(motionGroup(layer, id))) {
-                if (!object) continue;
-                // Pivots may be decorations, but don't allocate entries for
-                // every decorative object in a large moving group.
-                if (pivotObjects.contains(object) && (group.unsupported ||
-                    std::any_of(group.commands.begin(), group.commands.end(), [&](size_t index) {
-                        return active(index) && (motionCommands[index].progress.command.kind == moving_object_policy::CommandKind::Move ||
-                            motionCommands[index].pivot != object);
-                    }))) movingCenters.insert(object);
-                if (!motionRelevant(object)) continue;
-                double reach = group.reach;
-                for (auto index : group.commands) {
-                    if (auto* pivot = motionCommands[index].pivot) {
-                        reach = std::max(reach, 2.0 * std::hypot(object->m_positionX - pivot->m_positionX,
-                            object->m_positionY - pivot->m_positionY));
+        size_t graphLinks = 0;
+        spawnMembers = [&](int id, int depth) {
+            std::vector<MotionIndex> result;
+            if (depth > 32) { motionScene.truncated = true; return result; }
+            auto* objects = motionGroup(layer, id);
+            if (!objects) return result;
+            for (auto* object : CCArrayExt<GameObject*>(objects)) {
+                if (++graphLinks > Limits::LINKS) { motionScene.truncated = true; break; }
+                auto* trigger = typeinfo_cast<EffectGameObject*>(object);
+                if (!trigger || !trigger->m_isSpawnTriggered) continue;
+                auto i = event(trigger, depth + 1); if (i != NO_MOTION) result.push_back(i);
+            }
+            return result;
+        };
+        event = [&](EffectGameObject* trigger, int depth) -> MotionIndex {
+            if (!trigger) return NO_MOTION;
+            if (auto it = eventIndices.find(trigger); it != eventIndices.end()) return it->second;
+            if (depth > 32) { motionScene.truncated = true; return NO_MOTION; }
+            Event e; e.source = trigger->m_uniqueID; e.control = trigger->m_controlID;
+            e.sourceBody = body(trigger); e.once = !trigger->m_isMultiTriggered;
+            e.used = trigger->m_activated || trigger->m_activatedByPlayer1 || trigger->m_activatedByPlayer2;
+            auto index = appendEvent(e); if (index == NO_MOTION) return index;
+            eventIndices.emplace(trigger, index); // cycle guard BEFORE following a spawn graph
+            auto target = group(trigger->m_targetGroupID);
+            e.target = target;
+            int id = trigger->m_objectID;
+            if (id == 901 || id == 1346 || id == 1347) {
+                e.kind = EventKind::Action;
+                auto& a = e.action; a.target = target; a.source = e.source; a.control = e.control;
+                a.curve.time = {trigger->m_duration, 0.0, static_cast<int>(trigger->m_easingType), trigger->m_easingRate, false, true};
+                a.curve.skipFirstStep = true;
+                GameObject* pivot = nullptr;
+                bool supported = target != NO_MOTION && !trigger->m_isDynamicMode && !trigger->m_targetPlayer1 &&
+                    !trigger->m_targetPlayer2 && !trigger->m_followCPP;
+                if (id == 901) {
+                    a.curve.offset = {trigger->m_moveOffset.x, trigger->m_moveOffset.y};
+                    supported = supported && !trigger->m_useMoveTarget && !trigger->m_lockToPlayerX && !trigger->m_lockToPlayerY &&
+                        !trigger->m_lockToCameraX && !trigger->m_lockToCameraY && trigger->m_specialTarget == 0 && a.curve.consistent(nativeEase);
+                }
+                else {
+                    pivot = motionCenter(layer, trigger->m_centerGroupID); a.pivot = body(pivot); a.centerKey = trigger->m_centerGroupID;
+                    if (id == 1347) {
+                        a.follow = true; a.followMod = {trigger->m_followXMod, trigger->m_followYMod};
+                        a.followDuration = trigger->m_duration;
+                        supported = supported && pivot && a.followMod.finite() && std::isfinite(a.followDuration) && a.followDuration >= -1.0;
                     }
-                }
-                if (!nearby(object, reach) || (candidates.size() >= WATCH_LIMIT && !candidates.contains(object))) continue;
-                auto& candidate = candidates[object];
-                candidate.unsupported = candidate.unsupported || group.unsupported;
-                candidate.commands.insert(candidate.commands.end(), group.commands.begin(), group.commands.end());
-            }
-        }
-        for (auto* object : movingNow) {
-            if (nearby(object, 0.0) && candidates.size() < WATCH_LIMIT) candidates.try_emplace(object);
-        }
-        for (auto& [object, candidate] : candidates) {
-            auto pose = motionPose(object);
-            if (!pose.finite()) continue;
-            moving_object_policy::Trajectory path;
-            path.base = pose;
-            if (auto it = watched.find(object); it != watched.end() && tickCount - it->second.lastTick <= 1) {
-                path.observed = moving_object_policy::Forecast::from(it->second);
-            }
-            if (!candidate.unsupported && !candidate.commands.empty()) {
-                bool translates = false, rotates = false, sameCenter = true;
-                GameObject* center = nullptr;
-                for (auto index : candidate.commands) {
-                    auto const& command = motionCommands[index];
-                    if (command.progress.command.kind == moving_object_policy::CommandKind::Move) translates = translates || active(index);
                     else {
-                        rotates = true;
-                        if (center && center != command.pivot) sameCenter = false;
-                        center = command.pivot;
+                        a.curve.kind = CommandKind::Rotate;
+                        a.curve.degrees = trigger->m_rotationDegrees + 360.f * static_cast<float>(trigger->m_times360);
+                        a.curve.lockRotation = trigger->m_lockObjectRotation;
+                        supported = supported && trigger->m_rotationTargetID == 0 && !trigger->m_rotateFollowP1 &&
+                            !trigger->m_rotateFollowP2 && a.curve.consistent(nativeEase);
                     }
                 }
-                if (!rotates) path.model = moving_object_policy::Model::Translation;
-                else if (!translates && sameCenter && center) {
-                    // Independent translations / multiple moving pivots do not
-                    // commute. Do not pretend their simple sum is an exact orbit.
-                    bool staticCenter = true;
-                    if (center != object) {
-                        staticCenter = !movingCenters.contains(center);
-                        if (auto it = watched.find(center); it != watched.end() && it->second.velocity.linear.length() > 0.1) {
-                            staticCenter = false;
+                if (supported) describe(a, pivot);
+                else {
+                    e.kind = EventKind::Uncertain;
+                    if (target != NO_MOTION) { e.children.push_back(target); info[target].moveReach = 1000000.0; }
+                }
+            }
+            else if (id == 1268) {
+                auto* spawn = typeinfo_cast<SpawnTriggerGameObject*>(trigger);
+                if (spawn && !trigger->m_spawnOrdered && spawn->m_remapObjects.empty() && spawn->m_remapKeys.empty() &&
+                    spawn->m_delayRange == 0.f && std::isfinite(spawn->m_spawnDelay) && spawn->m_spawnDelay >= 0.f) {
+                    e.kind = EventKind::Spawn; e.delay = spawn->m_spawnDelay;
+                    e.children = spawnMembers(trigger->m_targetGroupID, depth + 1);
+                }
+                else e.kind = EventKind::Barrier;
+            }
+            else if (id == 1049) {
+                e.kind = EventKind::Toggle; e.activate = trigger->m_activateGroup;
+                if (e.activate) e.children = spawnMembers(trigger->m_targetGroupID, depth + 1);
+                if (target == NO_MOTION) e.kind = EventKind::Ignore;
+            }
+            else if (id == 1616) {
+                auto* control = typeinfo_cast<TriggerControlGameObject*>(trigger);
+                int mode = control ? static_cast<int>(control->m_customTriggerValue) : -1;
+                if (mode >= 0 && mode <= 2) {
+                    e.kind = EventKind::Control; e.operation = static_cast<Control>(mode);
+                    e.byControl = trigger->m_targetControlID; e.control = trigger->m_targetGroupID;
+                    if (!e.byControl) {
+                        if (auto* objects = motionGroup(layer, trigger->m_targetGroupID)) {
+                            for (auto* object : CCArrayExt<GameObject*>(objects)) {
+                                if (++graphLinks > Limits::LINKS) { motionScene.truncated = true; break; }
+                                e.sources.push_back(object->m_uniqueID);
+                            }
                         }
                     }
-                    if (staticCenter) {
-                        path.model = moving_object_policy::Model::Orbit;
-                        path.center = {center->m_positionX, center->m_positionY};
-                    }
                 }
-                path.commands = candidate.commands;
+                else e.kind = EventKind::Barrier;
             }
-            watchObject(object, false); // include moving orbs, even before an ordinary ground search
-            moverIndices.emplace(object, movers.size());
-            movers.push_back({object, object->getPosition(), object->getObjectRect(), std::move(path)});
+            else if (visualMotionTrigger(trigger)) e.kind = EventKind::Ignore;
+            else {
+                // Unknown chains/physics changes cannot be called a full safe
+                // horizon. Deliberately end coverage instead of firing real code.
+                e.kind = EventKind::Barrier;
+            }
+            if (trigger->m_spawnTriggerDelay != 0.f) e.kind = EventKind::Barrier;
+            motionScene.events[index] = std::move(e); return index;
+        };
+        double band = 1600.0 + coverage * std::max(0.01f, motionStep) * 12.0;
+        auto* p1 = layer->m_player1;
+        if (auto* queue = layer->m_spawnObjects ? static_cast<CCArray*>(layer->m_spawnObjects->objectForKey(channel)) : nullptr) {
+            int cursor = 0;
+            if (auto it = layer->m_gameState.m_spawnChannelRelated0.find(channel); it != layer->m_gameState.m_spawnChannelRelated0.end()) cursor = it->second;
+            if (cursor < 0 || static_cast<unsigned>(cursor) > queue->count()) motionScene.truncated = true;
+            for (unsigned i = static_cast<unsigned>(std::max(0, cursor)); i < queue->count(); ++i) {
+                if (motionScene.queue.size() >= Limits::EVENTS - 1) { motionScene.truncated = true; break; }
+                auto* trigger = typeinfo_cast<EffectGameObject*>(queue->objectAtIndex(i));
+                if (!trigger) { motionScene.truncated = true; break; }
+                Vec at{trigger->m_speedStart.x, trigger->m_speedStart.y};
+                double reference = p1 ? (motionScene.vertical ? p1->getPosition().y : p1->getPosition().x) : 0.0;
+                double coordinate = motionScene.vertical ? at.y : at.x;
+                bool beyond = motionScene.reverse ? coordinate < reference - band : coordinate > reference + band;
+                if (beyond) {
+                    Event stop; stop.kind = EventKind::Barrier; auto idx = appendEvent(stop);
+                    if (idx != NO_MOTION) motionScene.queue.push_back({idx, at, false});
+                    break; // keep a coverage boundary, not a false empty future
+                }
+                auto idx = event(trigger, 0);
+                if (idx == NO_MOTION) break;
+                bool touch = trigger->m_isTouchTriggered && !trigger->m_activated;
+                motionScene.queue.push_back({idx, at, touch, trigger->m_isTouchTriggered && trigger->m_activated});
+                if (touch) break;
+            }
         }
+        for (auto const& native : manager->m_spawnTriggerActions) {
+            if (native.m_finished) continue;
+            if (motionScene.pending.size() >= Limits::PENDING) { motionScene.truncated = true; break; }
+            MotionIndex idx = NO_MOTION;
+            bool children = native.m_gameObject == nullptr;
+            if (native.m_spawnOrdered || !native.m_remapKeys.empty()) {
+                Event stop; stop.kind = EventKind::Barrier; idx = appendEvent(stop); children = false;
+            }
+            else if (native.m_gameObject) idx = event(typeinfo_cast<EffectGameObject*>(native.m_gameObject), 0);
+            else {
+                Event spawn; spawn.kind = EventKind::Spawn; spawn.target = group(native.m_targetGroupID);
+                spawn.children = spawnMembers(native.m_targetGroupID, 0); idx = appendEvent(std::move(spawn));
+            }
+            if (idx == NO_MOTION || !std::isfinite(native.m_duration) || !std::isfinite(native.m_deltaTime)) {
+                motionScene.truncated = true; continue;
+            }
+            Pending p; p.event = idx; p.remaining = native.m_duration - native.m_deltaTime;
+            p.source = native.m_triggerUniqueID; p.control = native.m_controlID; p.children = children; p.paused = native.m_disabled;
+            motionScene.pending.push_back(p);
+        }
+        // Already-registered callbacks can start motion without crossing an X
+        // trigger. Trace their possible spawn targets, but do not guess the next
+        // physical button, item count, game event, collision, RNG or timer outcome.
+        std::unordered_set<MotionIndex> uncertainEvents;
+        std::function<void(MotionIndex, int)> uncertainEvent = [&](MotionIndex index, int depth) {
+            if (index == NO_MOTION || depth > 32) { motionScene.truncated = true; return; }
+            if (!uncertainEvents.insert(index).second) return;
+            auto const& e = motionScene.events[index];
+            auto mark = [&](MotionIndex g) { if (g != NO_MOTION) info[g].unknown = true; };
+            if (e.kind == EventKind::Action) mark(e.action.target);
+            else if (e.kind == EventKind::Toggle) mark(e.target);
+            else if (e.kind == EventKind::Uncertain) { for (auto g : e.children) mark(g); return; }
+            else if (e.kind == EventKind::Barrier) { motionScene.truncated = true; return; }
+            else if (e.kind == EventKind::Control) {
+                auto matches = [&](int source, int control) { return e.byControl ? control == e.control :
+                    std::find(e.sources.begin(), e.sources.end(), source) != e.sources.end(); };
+                for (auto const& a : motionScene.actions) if (matches(a.source, a.control)) mark(a.target);
+                for (auto const& candidate : motionScene.events) if (candidate.kind == EventKind::Action &&
+                    matches(candidate.action.source, candidate.action.control)) mark(candidate.action.target);
+                for (auto const& p : motionScene.pending) if (matches(p.source, p.control)) uncertainEvent(p.event, depth + 1);
+            }
+            if (e.kind == EventKind::Spawn || e.kind == EventKind::Toggle)
+                for (auto child : e.children) uncertainEvent(child, depth + 1);
+        };
+        auto registration = [&](int id, std::vector<int> const& remap, bool toggles) {
+            if (id <= 0) return;
+            if (!remap.empty()) { motionScene.truncated = true; return; }
+            auto g = group(id); if (g == NO_MOTION) return;
+            if (toggles) info[g].unknown = true;
+            auto children = spawnMembers(id, 0);
+            for (auto child : children) uncertainEvent(child, 0);
+        };
+        for (auto const& a : manager->m_unkVector1e0) if (!a.m_disabled) registration(a.m_targetGroupID, a.m_remapKeys, true);
+        for (auto const& a : manager->m_unkVector230) if (!a.m_disabled) registration(a.m_targetGroupID, a.m_remapKeys, true);
+        for (auto const& [id, actions] : manager->m_countTriggerActions) {
+            (void)id;
+            for (auto const& a : actions) if (!a.m_disabled) registration(a.m_targetGroupID, a.m_remapKeys, true);
+        }
+        for (auto const& [id, timer] : manager->m_timerItemMap) {
+            (void)id;
+            if (timer.m_active && !timer.m_disabled) registration(timer.m_targetGroupID, timer.m_remapKeys, false);
+        }
+        for (auto const& [key, actions] : layer->m_gameState.m_gameEventTriggers) {
+            (void)key;
+            for (auto const& a : actions) if (!a.m_inactive) registration(a.m_targetID, a.m_remapKeys, false);
+        }
+        for (auto const* channels : {&layer->m_gameState.m_enterEffectInstanceVectors, &layer->m_gameState.m_exitEffectInstanceVectors}) {
+            for (auto const& [id, instances] : *channels) {
+                (void)id;
+                for (auto const& a : instances) unknown(a.m_targetID);
+            }
+        }
+        // First identify dependency memberships, including decorative pivots and
+        // trigger sources, without allocating a mover for every decorative object.
+        std::vector<std::vector<MotionIndex>> memberships(bodies.size());
+        std::vector<std::vector<GameObject*>> groupObjects(info.size());
+        size_t membershipWork = 0;
+        for (MotionIndex g = 0; g < info.size(); ++g) {
+            auto* objects = motionGroup(layer, info[g].id);
+            if (!objects) continue;
+            for (auto* object : CCArrayExt<GameObject*>(objects)) {
+                if (++membershipWork > Limits::LINKS) { motionScene.truncated = true; break; }
+                if (!object) continue;
+                groupObjects[g].push_back(object);
+                if (auto it = bodyIndices.find(object); it != bodyIndices.end()) memberships[it->second].push_back(g);
+                if (motionRelevant(object)) for (auto* pivot : info[g].centers) {
+                    info[g].radius = std::max(info[g].radius, 2.0 * std::hypot(object->m_positionX - pivot->m_positionX,
+                        object->m_positionY - pivot->m_positionY));
+                }
+            }
+            if (motionScene.truncated) break;
+        }
+        // Conservative incoming reach, including dependencies. Cycles/unbounded
+        // unsupported effects expand coverage instead of silently culling them.
+        std::vector<double> reaches(info.size(), -1.0);
+        std::vector<bool> visiting(info.size(), false);
+        std::function<double(MotionIndex, int)> reach = [&](MotionIndex g, int depth) -> double {
+            if (depth > 32 || visiting[g] || info[g].unknown) return std::numeric_limits<double>::infinity();
+            if (reaches[g] >= 0.0) return reaches[g];
+            visiting[g] = true;
+            double value = info[g].moveReach + info[g].radius;
+            for (auto const& [pivot, mod] : info[g].dependencies) {
+                auto it = bodyIndices.find(pivot); if (it == bodyIndices.end()) continue;
+                if (mod > 0.0) for (auto parent : memberships[it->second]) value += mod * reach(parent, depth + 1);
+            }
+            // Different rotation centres, or repeated spawn activation, can
+            // accumulate travel outside a single static orbit. Collection must
+            // include their whole collision group, not guess a small circle.
+            if (info[g].centers.size() > 1) value = std::numeric_limits<double>::infinity();
+            visiting[g] = false; return reaches[g] = value;
+        };
+        auto nearby = [&](GameObject* object, double extra) {
+            if (!motionRelevant(object) || object == layer->m_player1 || object == layer->m_player2) return false;
+            double x = object->m_positionX;
+            return !p1 || std::abs(x - p1->getPosition().x) <= band + extra ||
+                (layer->m_gameState.m_isDualMode && layer->m_player2 && std::abs(x - layer->m_player2->getPosition().x) <= band + extra);
+        };
+        std::unordered_set<GameObject*> affected, explained;
+        std::unordered_map<GameObject*, double> incomingReach;
+        std::vector<GameObject*> incomingOrder;
+        for (MotionIndex g = 0; g < info.size(); ++g) {
+            double distance = reach(g, 0);
+            for (auto* object : groupObjects[g]) if (motionRelevant(object)) {
+                auto [it, added] = incomingReach.try_emplace(object, 0.0);
+                if (added) incomingOrder.push_back(object);
+                it->second += distance;
+            }
+        }
+        // Select bodies from the SUM of overlapping groups first; only then
+        // assign every membership in native order. Otherwise a far object first
+        // discovered through a later group silently loses an earlier transform.
+        for (auto* object : incomingOrder) if (nearby(object, incomingReach.at(object))) body(object);
+        for (MotionIndex g = 0; g < info.size(); ++g) {
+            for (auto* object : groupObjects[g]) {
+                auto it = bodyIndices.find(object); if (it == bodyIndices.end()) continue;
+                auto index = it->second;
+                motionScene.groups[g].members.push_back(index);
+                motionScene.bodies[index].uncertain = motionScene.bodies[index].uncertain || info[g].unknown;
+                affected.insert(object);
+                if (liveTargets.contains(g)) explained.insert(object);
+            }
+        }
+        for (auto* object : movingNow) if (nearby(object, 0.0) && !affected.contains(object)) {
+            auto index = body(object);
+            if (index != NO_MOTION) { motionScene.bodies[index].uncertain = true; affected.insert(object); }
+        }
+        for (auto* object : bodies) {
+            if (explained.contains(object)) continue;
+            auto it = watched.find(object);
+            if (it != watched.end() && it->second.moving() && tickCount - it->second.lastTick <= 1)
+                motionScene.bodies[bodyIndices.at(object)].uncertain = true;
+        }
+        // Native move-node registration order matters for float rounding on
+        // overlapping groups. New groups follow in first-registration order.
+        std::unordered_map<CCMoveCNode*, int> nodeGroups;
+        for (auto const& [id, node] : manager->m_unkMap618) nodeGroups.emplace(node, id);
+        std::unordered_set<MotionIndex> ordered;
+        for (auto* node : manager->m_unkVector6c0) {
+            auto n = nodeGroups.find(node); if (n == nodeGroups.end()) continue;
+            auto g = groupIndices.find(n->second);
+            if (g != groupIndices.end() && ordered.insert(g->second).second) motionScene.moveOrder.push_back(g->second);
+        }
+        for (MotionIndex i = 0; i < info.size(); ++i) if (ordered.insert(i).second) motionScene.moveOrder.push_back(i);
+        for (auto* object : bodies) {
+            if (!motionRelevant(object)) continue;
+            if (movers.size() >= WATCH_LIMIT) { motionScene.truncated = true; break; }
+            // Materialize the REAL rect/OBB caches once. Every speculative write
+            // after this snapshot (including oriented bounds) is restored.
+            auto rect = object->getObjectRect();
+            object->getOuterObjectRect();
+            watchObject(object, false);
+            moverIndices.emplace(object, movers.size());
+            movers.push_back({object, moving_object_state::Geometry<GameObject>(*object), rect, bodyIndices.at(object)});
+        }
+        // Verify the next full real world step where its phase is known. This is
+        // a separate scalar probe; it cannot change a ghost candidate or the live
+        // scene. Unexpected real triggers/ordering discrepancies lower confidence.
+        if (worldAlreadyAdvanced) {
+            Engine probe; probe.reset(motionScene); probe.step(motionStep / 60.0, nativeEase);
+            if (!probe.barrier) for (MotionIndex i = 0; i < bodies.size(); ++i) {
+                if (probe.bodies[i].certain) motionExpected.insert_or_assign(bodies[i], MotionExpected{probe.bodies[i].pose, tickCount, motionStep});
+            }
+        }
+        for (MotionIndex i = 0; i < bodies.size(); ++i) {
+            auto it = motionVerification.find(bodies[i]);
+            if (it != motionVerification.end() && it->second.suspect(tickCount)) motionScene.bodies[i].uncertain = true;
+        }
+        motionTimeline.reset(motionScene, {motionStep / 60.0, motionPhase, motionWorldAdvanced});
+    }
+
+    moving_scene_policy::Bounds motionBounds(CCRect const& r, double padding = 0.0) {
+        return {r.getMinX() - padding, r.getMinY() - padding, r.getMaxX() + padding, r.getMaxY() + padding};
+    }
+
+    void beginMovers() {
+        motionRunUncertain = false; motionLastIssue = "none";
+        if (buf.predictMovers) motionTimeline.begin();
     }
 
     void placeMovers(int step) {
-        moving_object_policy::StepTiming timing{motionStep / 60.0, motionPhase, motionWorldAdvanced};
-        double seconds = timing.secondsAt(step);
+        if (step == 0) {
+            for (auto const& mover : movers) mover.geometry.restore(*mover.object);
+            return;
+        }
+        auto const& frame = motionTimeline.next(nativeEase);
+        if (frame.barrier || frame.bodies.size() != motionScene.bodies.size()) {
+            motionRunUncertain = true; motionLastIssue = "unsupported trigger / scene coverage limit"; return;
+        }
+        std::vector<moving_scene_policy::Bounds> boxes; boxes.reserve(movers.size());
         for (auto const& mover : movers) {
-            auto pose = mover.path.at(seconds, [&](size_t index) {
-                auto& curve = motionCommands[index].progress;
-                return std::pair<moving_object_policy::Command const&, double>{curve.command,
-                    curve.at(timing.commandStep(step), timing.commandFirstStep(), timing.secondsPerStep,
-                        cachedMotionValues, nativeEase)};
-            });
-            auto delta = pose.position - mover.path.base.position;
-            // Preserve node floats AND GD's double-precision position separately.
-            // Each candidate starts from the same real pose; there is no drift from
-            // repeatedly adding/subtracting speculative transforms.
-            mover.object->setPosition(step == 0 ? mover.nodePosition : CCPoint{
-                static_cast<float>(mover.nodePosition.x + delta.x), static_cast<float>(mover.nodePosition.y + delta.y)});
-            mover.object->m_positionX = pose.position.x;
-            mover.object->m_positionY = pose.position.y;
-            mover.object->setRotationX(static_cast<float>(pose.rotationX));
-            mover.object->setRotationY(static_cast<float>(pose.rotationY));
-            mover.object->setObjectRectDirty(true);
-            mover.object->m_isOrientedBoxDirty = true;
+            auto const& state = frame.bodies[mover.body];
+            mover.geometry.place(*mover.object, state.pose, state.previous, state.disabled, state.enabledCounter);
+            auto bounds = motionBounds(mover.object->getObjectRect());
+            if (!state.certain) {
+                // An observed fallback is useful geometry, NOT a bound on an
+                // unsupported future. Do not certify a distant unknown mover as
+                // harmless just because its guessed pose misses a local bucket.
+                constexpr double extent = std::numeric_limits<double>::max();
+                bounds = {-extent, -extent, extent, extent};
+            }
+            boxes.push_back(bounds);
+        }
+        moverSpatial.reset(std::move(boxes));
+    }
+
+    void moversAfterCollisions(PlayerObject* player1) {
+        if (buf.predictMovers && player1) {
+            auto p = player1->getPosition(); motionTimeline.afterCollisions({p.x, p.y}, nativeEase);
+            if (!motionTimeline.coveredAfterCollisions()) {
+                motionRunUncertain = true; motionLastIssue = "unsupported future trigger / coverage boundary";
+            }
+        }
+    }
+
+    void queryMovers(CCRect const& rect) {
+        nearbyMovers.clear();
+        moverSpatial.query(motionBounds(rect), [&](size_t i) { nearbyMovers.push_back(i); });
+        // Native lists are stable by unique ID. Keep supplementary entries stable
+        // too; unordered buckets must not decide overlapping-platform priority.
+        std::sort(nearbyMovers.begin(), nearbyMovers.end(), [](size_t a, size_t b) {
+            int ua = movers[a].object->m_uniqueID, ub = movers[b].object->m_uniqueID;
+            return ua != ub ? ua < ub : a < b;
+        });
+    }
+
+    CCRect moverQuery(PlayerObject* player, float dt) {
+        auto rect = player->getObjectRect();
+        float px = std::max(6.f, std::abs(player->m_playerSpeed * dt * 6.f));
+        float py = std::max(6.f, static_cast<float>(std::abs(player->m_yVelocity * dt)) + 4.f);
+        rect.origin.x -= px; rect.origin.y -= py;
+        rect.size.width += px * 2.f; rect.size.height += py * 2.f;
+        return rect;
+    }
+
+    void checkMovingCoverage(PlayerObject* player, float dt) {
+        if (!buf.predictMovers || movers.empty() || !player) return;
+        auto query = moverQuery(player, dt); queryMovers(query);
+        moving_object_policy::StepTiming timing{motionStep / 60.0, motionPhase, motionWorldAdvanced};
+        if (timing.secondsAt(buf.simTick + 1) <= 0.0) return; // current real world pose is still known
+        auto const* frame = motionTimeline.current();
+        if (!frame || frame->barrier) { motionRunUncertain = true; return; }
+        for (auto i : nearbyMovers) {
+            auto const& mover = movers[i]; auto* object = mover.object;
+            if (frame->bodies[mover.body].certain || object->m_isNoTouch ||
+                buf.simDisabled.contains(object) || buf.harmless.contains(object)) continue;
+            if (buf.haveRealRect && buf.simTick <= 1 && hasType(HAZARD_TYPES, object) &&
+                (mover.originalRect.intersectsRect(buf.coreRect1) || mover.originalRect.intersectsRect(buf.coreRect2))) continue;
+            motionRunUncertain = true; motionLastIssue = "unmodeled or mismatched motion near ghost";
         }
     }
 
     CCRect movingRectAfter(GameObject* object, double seconds) {
         auto rect = object->getObjectRect();
-        if (!buf.predictMovers || buf.simulating) return rect;
+        if (!buf.predictMovers || buf.simulating || !std::isfinite(seconds) || seconds <= 0.0) return rect;
         collectMovers(GameManager::get()->m_playLayer);
-        auto it = moverIndices.find(object);
-        if (it == moverIndices.end()) return rect;
-        auto const& path = movers[it->second].path;
-        auto pose = path.at(seconds, [&](size_t index) {
-            auto const& command = motionCommands[index].progress.command;
-            return std::pair<moving_object_policy::Command const&, double>{command,
-                command.time.frozen ? 0.0 : command.progressAfter(seconds,
-                    std::clamp(static_cast<double>(motionPhase), 0.0, 1.0) * motionStep / 60.0, nativeEase)};
-        });
-        auto delta = pose.position - path.base.position;
-        rect.origin.x += static_cast<float>(delta.x);
-        rect.origin.y += static_cast<float>(delta.y);
-        return rect; // contact guard only: translated orb bounds, not a replacement collision solver
+        auto it = moverIndices.find(object); if (it == moverIndices.end()) return rect;
+        auto const& mover = movers[it->second];
+        moving_scene_policy::Engine contact; contact.reset(motionScene);
+        // This guard only asks about the next delivery boundary. It must not fire
+        // even private future triggers based on an invented future player route.
+        double dt = motionWorldAdvanced ? 0.0 : std::min(seconds, motionStep / 60.0);
+        contact.step(dt, nativeEase);
+        if (contact.barrier || !contact.bodies[mover.body].certain) return rect;
+        auto const& state = contact.bodies[mover.body];
+        mover.geometry.place(*object, state.pose, state.previous, state.disabled, state.enabledCounter);
+        auto predicted = object->getObjectRect();
+        mover.geometry.restore(*object);
+        return predicted; // native rotated/resized bounds, not just a shifted original rect
     }
 
     // v2.4 drift check: the ghost run for the input you actually made is recorded, then
@@ -1862,8 +2260,15 @@ namespace {
         bool safe = false;
         bool aborted = false;
 
-        collectMovers(layer);
+        auto motionDeadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double, std::milli>(std::max(0.0, buf.budgetMs)));
+        bool motionAborted = false;
+        collectMovers(layer, total);
+        beginMovers();
         for (; tick < total; ++tick) {
+            if (buf.predictMovers && tick % 8 == 0 && std::chrono::steady_clock::now() > motionDeadline) {
+                motionLastIssue = "motion prediction time budget"; motionAborted = true; break;
+            }
             if (tick % 16 == 0 && ((guidedRun && std::chrono::steady_clock::now() > guidedRun->deadline) ||
                     (manualRun && std::chrono::steady_clock::now() > manualRun->deadline))) {
                 aborted = true;
@@ -1934,7 +2339,12 @@ namespace {
             float stepDt = tick == 0 ? dt * buf.firstStep : dt;
             // Input sees the current contact/position. Only then advance the
             // obstacles to this step's end for physics and collision checks.
-            if (!movers.empty()) placeMovers(tick + 1);
+            if (buf.predictMovers) {
+                placeMovers(tick + 1);
+                checkMovingCoverage(buf.ghost1, dt);
+                if (second) checkMovingCoverage(buf.ghost2, dt);
+                if (motionRunUncertain) { motionAborted = true; break; }
+            }
             advanceGhost(buf.ghost1, stepDt);
             if (second) {
                 advanceGhost(buf.ghost2, stepDt);
@@ -1951,10 +2361,13 @@ namespace {
             if (!buf.ghostDied && second) {
                 checkGhost(layer, buf.ghost2, dt);
             }
+            if (motionRunUncertain) { motionAborted = true; break; }
             if (buf.ghostDied) {
                 died = true;
                 break;
             }
+            moversAfterCollisions(buf.ghost1); // native trigger tail, once after BOTH players
+            if (motionRunUncertain) { motionAborted = true; break; }
             // Also catch gravity changes applied directly to the player rather
             // than through GJBaseGameLayer::flipGravity.
             if ((buf.ghost1->m_isDart && upside1 != buf.ghost1->m_isUpsideDown) ||
@@ -2019,6 +2432,10 @@ namespace {
         ++buf.simRuns;
         buf.simTicks += tick + 1;
 
+        if (motionAborted) {
+            // Unknown motion/budget is NOT a witnessed death or a safe horizon.
+            aborted = true; safe = false; died = false; buf.ghostDied = false;
+        }
         // Died or hit an unsimulated portal before the delayed input even fired:
         // longer delays can't do better, stop searching.
         if (aborted || ((died || buf.ghostHitPortal) && tick < delay)) {
@@ -2032,7 +2449,7 @@ namespace {
             buf.ghost2->stopAllActions();
         }
         buf.simulating = false;
-        return safe ? horizon : survived;
+        return motionAborted ? 0 : safe ? horizon : survived;
     }
 
     // v2.70: when the current click started being processed. Extra work after a
@@ -4701,9 +5118,7 @@ namespace {
         tapHold = {};
         robotHold = {};
         pending = {}; // never score a previous attempt after a manual restart
-        watched.clear();
-        movingNow.clear();
-        clearMovingPrediction();
+        forgetMovingObjects();
         drift = {};
         buf.harmless.clear();
         buf.simUsed.clear();
@@ -5395,7 +5810,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v2.101 loaded (GD 2.2091 / Geode 6). F3 x5 opens the menu, F6 cycles the stage, F10 shows the path");
+    say("{} loaded (GD 2.2091 / Geode 6). F3 x5 opens the menu, F6 cycles the stage, F10 shows the path", Mod::get()->getVersion().toVString());
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -5662,6 +6077,7 @@ class $modify(BufEffectGameObject, EffectGameObject) {
         if (buf.simulating) {
             return;
         }
+        invalidateMovingPrediction();
         EffectGameObject::triggerObject(layer, uniqueID, remapKeys);
     }
 };
@@ -6039,20 +6455,14 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         static std::vector<GameObject*> relevant;
         relevant.clear();
         int sourceCount = objects ? std::min(std::max(0, objectCount), static_cast<int>(objects->size())) : 0;
-        int extra = buf.predictMovers ? static_cast<int>(movers.size()) : 0;
-        if (static_cast<int>(relevant.capacity()) < sourceCount + extra) relevant.reserve(sourceCount + extra);
-        CCRect movedQuery;
-        if (extra > 0) {
+        if (buf.predictMovers && !movers.empty()) {
             // GD's section lists describe the real scene, not the temporarily
             // predicted one. Include movers entering from a different section.
-            movedQuery = player->getObjectRect();
-            float px = std::max(6.f, std::abs(player->m_playerSpeed * dt * 6.f));
-            float py = std::max(6.f, static_cast<float>(std::abs(player->m_yVelocity * dt)) + 4.f);
-            movedQuery.origin.x -= px;
-            movedQuery.origin.y -= py;
-            movedQuery.size.width += px * 2.f;
-            movedQuery.size.height += py * 2.f;
+            checkMovingCoverage(player, dt);
         }
+        else nearbyMovers.clear();
+        int extra = static_cast<int>(nearbyMovers.size());
+        if (static_cast<int>(relevant.capacity()) < sourceCount + extra) relevant.reserve(sourceCount + extra);
 
         // Hot loop: only nearby moved objects supplement the original section
         // list; a per-collision-check set prevents processing one mover twice.
@@ -6061,12 +6471,17 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         bool haveRect = false;
         CCRect ghostRect;
         for (int i = 0; i < sourceCount + extra; ++i) {
-            auto* object = i < sourceCount ? (*objects)[i] : movers[i - sourceCount].object;
+            auto* object = i < sourceCount ? (*objects)[i] : movers[nearbyMovers[i - sourceCount]].object;
             if (!object) continue;
-            if (i >= sourceCount && (object->m_isGroupDisabled || object->m_isGroupDisabledTemp || object->m_isNoTouch ||
-                    !movedQuery.intersectsRect(object->getObjectRect()))) continue;
+            if (object->m_isGroupDisabled || object->m_isGroupDisabledTemp || object->m_isNoTouch) continue;
             auto moved = moverIndices.find(object);
-            if (moved != moverIndices.end() && !checkedMovers.insert(object).second) continue;
+            if (moved != moverIndices.end()) {
+                if (!checkedMovers.insert(object).second) continue;
+                if (auto const* frame = motionTimeline.current(); frame && !frame->barrier) {
+                    auto const& state = frame->bodies[movers[moved->second].body];
+                    if (buf.avoidMovers && state.pose.position != state.previous) buf.sawMover = true;
+                }
+            }
             // Mirror portals only change the camera. Keep predicting in world coordinates,
             // without forwarding them to the real layer or terminating the ghost path.
             if (object->m_objectType == GameObjectType::InverseMirrorPortal ||
@@ -6133,6 +6548,9 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 }
             }
         }
+        if (buf.predictMovers) std::stable_sort(relevant.begin(), relevant.end(), [](GameObject* a, GameObject* b) {
+            return a->m_uniqueID < b->m_uniqueID;
+        });
         GJBaseGameLayer::collisionCheckObjects(player, &relevant, static_cast<int>(relevant.size()), dt);
     }
 

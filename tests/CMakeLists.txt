@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 enable_testing()
 file(GLOB POLICY_TESTS CONFIGURE_DEPENDS "*_test.cpp")
 
-option(INPUT_BUFFER_MAIN_REGRESSIONS "Test extracted production input/simulation control flow" ON)
+option(INPUT_BUFFER_MAIN_REGRESSIONS "Test extracted production input/simulation/motion control flow" ON)
 if(INPUT_BUFFER_MAIN_REGRESSIONS)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     set(main_fixture "${CMAKE_CURRENT_BINARY_DIR}/main_runtime_test.cpp")
@@ -22,6 +22,17 @@ if(INPUT_BUFFER_MAIN_REGRESSIONS)
         message(FATAL_ERROR "Could not extract production runtime regressions")
     endif()
     list(APPEND POLICY_TESTS "${main_fixture}")
+    set(motion_fixture "${CMAKE_CURRENT_BINARY_DIR}/motion_runtime_test.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/motion_runtime_test.cpp.in"
+        "${CMAKE_CURRENT_SOURCE_DIR}/extract_motion_regressions.py")
+    execute_process(COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/extract_motion_regressions.py" "${motion_fixture}"
+        RESULT_VARIABLE motion_extract_result)
+    if(NOT motion_extract_result EQUAL 0)
+        message(FATAL_ERROR "Could not extract production motion regressions")
+    endif()
+    list(APPEND POLICY_TESTS "${motion_fixture}")
 endif()
 
 foreach(source IN LISTS POLICY_TESTS)
