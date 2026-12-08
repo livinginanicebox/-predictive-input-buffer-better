@@ -21,8 +21,13 @@ sim = source[sim_start:sim_end]
 assert sim.index("placeMovers(tick + 1)") < sim.index("advanceGhost(buf.ghost1")
 assert sim.index("checkGhost(layer, buf.ghost2") < sim.index("moversAfterCollisions(buf.ghost1)")
 assert sim.count("moversAfterCollisions(buf.ghost1)") == 1
-assert "placeMovers(0)" in sim
+assert sim.index("restoreObjects()") < sim.index("placeMovers(0)")
 assert "motionAborted ? 0" in sim
+assert "if (end == SimEnd::StopSearch && base == 0)" in source
+for kind in ("SpawnTriggerGameObject", "TriggerControlGameObject"):
+    hook = source.index(f"class $modify(Buf{'SpawnTrigger' if kind.startswith('Spawn') else 'TriggerControl'}, {kind})")
+    call = source.index(f"{kind}::triggerObject(layer, uniqueID, remapKeys);", hook)
+    assert "if (buf.simulating)" in source[hook:call] and "invalidateMovingPrediction()" in source[hook:call]
 assert "movers[nearbyMovers[i - sourceCount]].object" in source
 assert "movers[i - sourceCount].object" not in source
 # The adapter may read native storage, but must never tick live commands/actions.

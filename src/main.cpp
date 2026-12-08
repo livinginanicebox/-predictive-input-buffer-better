@@ -51,6 +51,8 @@
 #include <Geode/modify/CCCircleWave.hpp>
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
 #include <Geode/modify/EffectGameObject.hpp>
+#include <Geode/modify/SpawnTriggerGameObject.hpp>
+#include <Geode/modify/TriggerControlGameObject.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/GameObject.hpp>
 #include <Geode/modify/HardStreak.hpp>
@@ -1214,6 +1216,7 @@ namespace {
 
     void collectMovers(PlayLayer* layer, int horizon = 0) {
         using namespace moving_scene_policy;
+        using MotionEvent = moving_scene_policy::Event; // do not collide with geode::Event
         if (!buf.predictMovers || !layer) { clearMovingPrediction(); return; }
         int coverage = 512;
         while (coverage < std::min(horizon, Limits::STEPS)) coverage *= 2;
@@ -1329,7 +1332,7 @@ namespace {
         // preserved; pure spawn chains use private timers and never call GD.
         std::function<MotionIndex(EffectGameObject*, int)> event;
         std::function<std::vector<MotionIndex>(int, int)> spawnMembers;
-        auto appendEvent = [&](Event e) -> MotionIndex {
+        auto appendEvent = [&](MotionEvent e) -> MotionIndex {
             if (motionScene.events.size() >= Limits::EVENTS) { motionScene.truncated = true; return NO_MOTION; }
             MotionIndex i = motionScene.events.size(); motionScene.events.push_back(std::move(e)); return i;
         };
@@ -1351,7 +1354,7 @@ namespace {
             if (!trigger) return NO_MOTION;
             if (auto it = eventIndices.find(trigger); it != eventIndices.end()) return it->second;
             if (depth > 32) { motionScene.truncated = true; return NO_MOTION; }
-            Event e; e.source = trigger->m_uniqueID; e.control = trigger->m_controlID;
+            MotionEvent e; e.source = trigger->m_uniqueID; e.control = trigger->m_controlID;
             e.sourceBody = body(trigger); e.once = !trigger->m_isMultiTriggered;
             e.used = trigger->m_activated || trigger->m_activatedByPlayer1 || trigger->m_activatedByPlayer2;
             auto index = appendEvent(e); if (index == NO_MOTION) return index;
@@ -1448,7 +1451,7 @@ namespace {
                 double coordinate = motionScene.vertical ? at.y : at.x;
                 bool beyond = motionScene.reverse ? coordinate < reference - band : coordinate > reference + band;
                 if (beyond) {
-                    Event stop; stop.kind = EventKind::Barrier; auto idx = appendEvent(stop);
+                    MotionEvent stop; stop.kind = EventKind::Barrier; auto idx = appendEvent(stop);
                     if (idx != NO_MOTION) motionScene.queue.push_back({idx, at, false});
                     break; // keep a coverage boundary, not a false empty future
                 }
@@ -1465,11 +1468,11 @@ namespace {
             MotionIndex idx = NO_MOTION;
             bool children = native.m_gameObject == nullptr;
             if (native.m_spawnOrdered || !native.m_remapKeys.empty()) {
-                Event stop; stop.kind = EventKind::Barrier; idx = appendEvent(stop); children = false;
+                MotionEvent stop; stop.kind = EventKind::Barrier; idx = appendEvent(stop); children = false;
             }
             else if (native.m_gameObject) idx = event(typeinfo_cast<EffectGameObject*>(native.m_gameObject), 0);
             else {
-                Event spawn; spawn.kind = EventKind::Spawn; spawn.target = group(native.m_targetGroupID);
+                MotionEvent spawn; spawn.kind = EventKind::Spawn; spawn.target = group(native.m_targetGroupID);
                 spawn.children = spawnMembers(native.m_targetGroupID, 0); idx = appendEvent(std::move(spawn));
             }
             if (idx == NO_MOTION || !std::isfinite(native.m_duration) || !std::isfinite(native.m_deltaTime)) {
@@ -1651,6 +1654,10 @@ namespace {
 
     moving_scene_policy::Bounds motionBounds(CCRect const& r, double padding = 0.0) {
         return {r.getMinX() - padding, r.getMinY() - padding, r.getMaxX() + padding, r.getMaxY() + padding};
+    }
+
+    void unmodeledMotionEffect(char const* reason) {
+        if (buf.simulating && buf.predictMovers) { motionRunUncertain = true; motionLastIssue = reason; }
     }
 
     void beginMovers() {
@@ -2426,9 +2433,6 @@ namespace {
             }
         }
 
-        if (!movers.empty()) {
-            placeMovers(0);  // back exactly where they were
-        }
         ++buf.simRuns;
         buf.simTicks += tick + 1;
 
@@ -2444,6 +2448,12 @@ namespace {
         buf.runOrbs = static_cast<int>(buf.orbsUsed.size());
         buf.runHarmless = static_cast<int>(buf.harmless.size());
         restoreObjects();
+        if (!movers.empty()) {
+            // Ring/dash scale restoration can dirty collision caches. Restore
+            // borrowed motion geometry LAST so those setters cannot dirty the
+            // exact rect/OBB/offset snapshot we are returning to the real game.
+            placeMovers(0);
+        }
         buf.ghost1->stopAllActions();
         if (buf.ghost2) {
             buf.ghost2->stopAllActions();
@@ -3544,6 +3554,12 @@ namespace {
             }
         }
         restoreObjects();
+        if (!movers.empty()) {
+            // Ring/dash scale restoration can dirty collision caches. Restore
+            // borrowed motion geometry LAST so those setters cannot dirty the
+            // exact rect/OBB/offset snapshot we are returning to the real game.
+            placeMovers(0);
+        }
         buf.ghost1->stopAllActions();
         buf.simulating = false;
         buf.orbClick = buf.assumeOrbs;
@@ -4555,6 +4571,14 @@ namespace {
         buf.trackMovers = false;
         const int baseOrbs = buf.runOrbs;      // v2.90: orbs the ghost clicked for you in that run
         const int baseHarmless = buf.runHarmless;  // v2.91: hazards it ignored as "you're touching it"
+
+        if (end == SimEnd::StopSearch && base == 0) {
+            // Coverage/budget failure is not evidence that the player's literal
+            // input dies. Never turn a zero-score unknown into a death-based save.
+            if (buf.explain) say("pass {}: prediction incomplete (no witnessed death)", down ? "press" : "release");
+            buf.appliedInput = down;
+            return false;
+        }
 
         // v2.30 diagnostics: a ghost that dies within a few ticks while you live means the
         // prediction doesn't match you there. Log what killed it and how both hitboxes compare.
@@ -6075,10 +6099,37 @@ class $modify(BufEffectGameObject, EffectGameObject) {
 
     void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
         if (buf.simulating) {
+            bool interaction = hasType(INTERACT_TYPES | STOP_TYPES | SIZE_TYPES, this) || speedPortalValue(m_objectID) > 0.f;
+            if (!interaction && !visualMotionTrigger(this)) unmodeledMotionEffect("native effect callback during ghost run");
             return;
         }
         invalidateMovingPrediction();
         EffectGameObject::triggerObject(layer, uniqueID, remapKeys);
+    }
+};
+
+// Spawn and Stop/Pause/Resume override EffectGameObject::triggerObject, so a
+// base-class hook alone neither invalidates their real changes nor suppresses
+// a speculative virtual call. Keep these paths separate from the scalar graph.
+class $modify(BufSpawnTrigger, SpawnTriggerGameObject) {
+    static void onModify(auto& self) {
+        (void)self.setHookPriority("SpawnTriggerGameObject::triggerObject", HOOK_PRIORITY);
+    }
+    void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
+        if (buf.simulating) { unmodeledMotionEffect("native spawn callback during ghost run"); return; }
+        invalidateMovingPrediction();
+        SpawnTriggerGameObject::triggerObject(layer, uniqueID, remapKeys);
+    }
+};
+
+class $modify(BufTriggerControl, TriggerControlGameObject) {
+    static void onModify(auto& self) {
+        (void)self.setHookPriority("TriggerControlGameObject::triggerObject", HOOK_PRIORITY);
+    }
+    void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
+        if (buf.simulating) { unmodeledMotionEffect("native trigger-control callback during ghost run"); return; }
+        invalidateMovingPrediction();
+        TriggerControlGameObject::triggerObject(layer, uniqueID, remapKeys);
     }
 };
 
@@ -6655,59 +6706,72 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
     // prediction run, many times a click), which broke triggers in some levels.
     void toggleGroupTriggered(int group, bool activate, std::vector<int> const& remapKeys, int triggerID, int controlID) {
         if (buf.simulating) {
-            // v2.75: a toggle orb that switches a group off: the ghost stops colliding with
-            // that group for the rest of this prediction (the real objects aren't touched)
-            if (!activate) {
-                if (auto* objects = this->getGroup(group)) {
-                    for (auto* object : CCArrayExt<GameObject*>(objects)) {
-                        buf.simDisabled.insert(object);
-                    }
+            // Player/orb-generated group effects are not in the autonomous queue
+            // history. Do not reuse a cached world through that unknown branch or
+            // call getGroup(), which can allocate in the real layer.
+            if (group > 0 && static_cast<size_t>(group) < this->m_groups.size()) {
+                if (auto* objects = this->m_groups[group]; objects && objects->count() > 0) {
+                    unmodeledMotionEffect("player-generated group effect / spawn");
+                    if (!activate) for (auto* object : CCArrayExt<GameObject*>(objects)) buf.simDisabled.insert(object);
                 }
             }
             return;
         }
+        invalidateMovingPrediction();
         GJBaseGameLayer::toggleGroupTriggered(group, activate, remapKeys, triggerID, controlID);
     }
 
     void spawnGroup(int group, bool ordered, double delay, std::vector<int> const& remapKeys, int triggerID, int controlID) {
         if (buf.simulating) {
+            unmodeledMotionEffect("player-generated spawn");
             return;
         }
+        invalidateMovingPrediction();
         GJBaseGameLayer::spawnGroup(group, ordered, delay, remapKeys, triggerID, controlID);
     }
 
     void toggleGroup(int id, bool activate) {
         if (buf.simulating) {
+            unmodeledMotionEffect("player-generated group toggle");
             return;
         }
+        invalidateMovingPrediction();
         GJBaseGameLayer::toggleGroup(id, activate);
     }
 
     void pickupItem(EffectGameObject* object) {
         if (buf.simulating) {
+            unmodeledMotionEffect("player-generated item activation");
             return;
         }
+        invalidateMovingPrediction();
         GJBaseGameLayer::pickupItem(object);
     }
 
     void updateCounters(int itemId, int value) {
         if (buf.simulating) {
+            unmodeledMotionEffect("player-generated counter activation");
             return;
         }
+        invalidateMovingPrediction();
         GJBaseGameLayer::updateCounters(itemId, value);
     }
 
     void activateItemEditTrigger(ItemTriggerGameObject* object) {
         if (buf.simulating) {
+            unmodeledMotionEffect("player-generated item edit");
             return;
         }
+        invalidateMovingPrediction();
         GJBaseGameLayer::activateItemEditTrigger(object);
     }
 
     void activateItemCompareTrigger(ItemTriggerGameObject* object, std::vector<int> const& remapKeys) {
         if (buf.simulating) {
+            unmodeledMotionEffect("player-generated item compare");
             return;
         }
+        invalidateMovingPrediction();
         GJBaseGameLayer::activateItemCompareTrigger(object, remapKeys);
     }
 

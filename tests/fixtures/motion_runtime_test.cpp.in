@@ -173,6 +173,10 @@ void invalidateMovingPrediction();
 void verifyMovingPrediction();
 namespace fmt { template <typename... Args> std::string format(char const*, Args const&...) { return "motion diagnostic"; } }
 
+// Geode's prelude imports its own Event type. Keep that native namespace
+// collision present here instead of letting a test double hide a Windows error.
+namespace geode { struct Event {}; }
+using namespace geode;
 #define near
 #define far
 @MOTION_PRODUCTION@
