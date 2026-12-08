@@ -53,7 +53,7 @@ struct OBB2D {
 };
 struct GameObject : CCObject {
     double m_positionX = 0, m_positionY = 0;
-    CCPoint node, m_lastPosition, m_boxOffset, m_startPosition;
+    CCPoint node, m_obPosition, m_lastPosition, m_boxOffset, m_startPosition;
     CCRect m_objectRect, m_textureRect;
     float m_positionXOffset = 0, m_positionYOffset = 0, m_rotationXOffset = 0, m_rotationYOffset = 0, m_unk2A8 = 0, m_unk2B0 = 0;
     float m_unmodifiedPositionX = 0, m_unmodifiedPositionY = 0, m_startRotationX = 0, m_startRotationY = 0;
@@ -84,6 +84,7 @@ struct GameObject : CCObject {
     }
     CCRect getOuterObjectRect() {
         auto r = getObjectRect();
+        m_obPosition = {static_cast<float>(m_positionX), static_cast<float>(m_positionY)};
         if (m_isOrientedBoxDirty) {
             box.m_center = {static_cast<float>(m_positionX), static_cast<float>(m_positionY)};
             box.m_corners[0] = r.origin; box.m_positions[0] = node;
@@ -155,7 +156,7 @@ struct PlayLayer {
 struct GameManager { PlayLayer* m_playLayer = nullptr; static GameManager* get() { static GameManager m; return &m; } };
 struct GameToolbox { static float getEasedValue(float t, int style, float rate) { return style == 2 ? std::pow(t, rate) : t; } };
 struct Buffer {
-    bool predictMovers = true, avoidMovers = false, sawMover = false, simulating = false, haveRealRect = false;
+    bool predictMovers = true, avoidMovers = false, sawMover = false, simulating = false, haveRealRect = false, explain = false;
     int simTick = 0; float tickLength = 0.25f, firstStep = 1;
     CCRect coreRect1, coreRect2;
     std::unordered_set<GameObject*> simDisabled, harmless;
@@ -173,6 +174,7 @@ float speedPortalValue(int) { return 0; }
 void invalidateMovingPrediction();
 void verifyMovingPrediction();
 namespace fmt { template <typename... Args> std::string format(char const*, Args const&...) { return "motion diagnostic"; } }
+template <typename... Args> void say(char const*, Args const&...) {}
 
 // Geode's prelude imports its own Event type. Keep that native namespace
 // collision present here instead of letting a test double hide a Windows error.
@@ -189,7 +191,7 @@ struct Fixture {
     PlayLayer layer; PlayerObject player; GJEffectManager manager; CCDictionary parents, channels;
     std::vector<std::unique_ptr<CCArray>> arrays;
     Fixture() {
-        forgetMovingObjects(); buf = {}; tickCount = 1; worldAlreadyAdvanced = false;
+        forgetMovingObjects(); motionForecast = {}; buf = {}; tickCount = 1; worldAlreadyAdvanced = false;
         layer.m_player1 = &player; layer.m_effectManager = &manager; layer.m_parentGroupsDict = &parents; layer.m_spawnObjects = &channels;
         GameManager::get()->m_playLayer = &layer;
     }
@@ -211,11 +213,11 @@ int main() {
         Fixture f; GameObject o; o.setPosition({10, 0}); f.group(1, {&o});
         GroupCommandObject2 a; a.m_moveOffset = {120, 0}; f.manager.m_unkVector560.push_back(a);
         f.collect(); assert(movers.size() == 1 && motionScene.bounded());
-        auto before = moving_object_state::Geometry<GameObject>(o); auto originalBox = o.box; auto originalTexture = o.m_textureRect;
+        auto before = moving_object_state::Geometry<GameObject>(o); auto originalBox = o.box; auto originalTexture = o.m_textureRect; auto originalNodeCache = o.m_obPosition;
         for (int run = 0; run < 20; ++run) {
             beginMovers(); f.step(1); assert(close(o.m_positionX, 10.5)); assert(close(o.m_lastPosition.x, 10));
             f.step(2); assert(close(o.m_positionX, 11)); assert(close(o.m_lastPosition.x, 10.5));
-            o.getOuterObjectRect(); placeMovers(0); assert(o.m_positionX == 10 && o.node.x == 10 && o.box == originalBox && o.m_textureRect == originalTexture);
+            o.getOuterObjectRect(); placeMovers(0); assert(o.m_positionX == 10 && o.node.x == 10 && o.box == originalBox && o.m_textureRect == originalTexture && o.m_obPosition == originalNodeCache);
             assert(o.m_lastPosition.x == 0 && !o.m_isOrientedBoxDirty);
         }
         assert(motionTimeline.worldSteps == 2 && motionTimeline.cacheHits == 38); (void)before; ++passed;
@@ -372,6 +374,115 @@ int main() {
         Fixture f; GameObject o, a, b; f.group(1, {&o}); f.group(2, {&a, &b});
         GroupCommandObject2 r; r.m_commandType = 1; r.m_centerGroupID = 2; r.m_rotationOffset = 90; f.manager.m_unkVector560 = {r};
         f.collect(); f.step(1); checkMovingCoverage(&f.player, TICK); assert(motionRunUncertain); placeMovers(0); ++passed;
+    }
+    {
+        // A distant unsupported dependency used to veto EVERY ordinary click,
+        // even when the nearby mover had a supported native command.
+        Fixture f; GameObject distant, known; distant.setPosition({10000000, 0}); known.setPosition({30, 0});
+        f.group(1, {&distant}); f.group(2, {&known});
+        GroupCommandObject2 unsupported; unsupported.m_lockToPlayerX = true;
+        GroupCommandObject2 supported; supported.m_targetGroupID = 2; supported.m_moveOffset = {240, 0};
+        f.manager.m_unkVector560 = {unsupported, supported}; f.collect();
+        auto originalKnown = known.m_obPosition;
+        for (int run = 0; run < 3; ++run) {
+            MotionForecastScope ordinary(true); beginMovers(true); f.step(1); checkMovingCoverage(&f.player, TICK);
+            assert(!motionRunUncertain && motionForecast.limited && close(known.m_positionX, 31));
+            assert(!motionPreviewTimeline.current()->bodies[movers[moverIndices.at(&distant)].body].certain);
+            assert(moverChangesPosition(movers[moverIndices.at(&known)])); // avoidance uses the active preview, not a stale strict cache
+            known.getOuterObjectRect(); placeMovers(0); assert(known.m_positionX == 30 && known.m_obPosition == originalKnown);
+        }
+        assert(motionPreviewTimeline.cacheHits == 2 && motionTimeline.cachedFrames() == 0);
+        beginMovers(); f.step(1); checkMovingCoverage(&f.player, TICK); assert(motionRunUncertain); placeMovers(0); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        EffectGameObject unsupported, move; unsupported.m_objectID = 1935;
+        move.m_objectID = 901; move.m_targetGroupID = 1; move.m_moveOffset = {240, 0}; move.m_speedStart = {2, 0};
+        f.queue({&unsupported, &move}); f.collect();
+        f.step(1, 1); assert(motionRunUncertain); placeMovers(0);
+        {
+            MotionForecastScope ordinary(true); beginMovers(true);
+            for (int i = 1; i <= 5; ++i) { f.step(i, static_cast<float>(i)); assert(!motionRunUncertain); }
+            assert(close(o.m_positionX, 2) && motionForecast.limited);
+            assert(motionScene.events[0].kind == moving_scene_policy::EventKind::Barrier);
+            assert(motionPreviewScene->events[0].kind == moving_scene_policy::EventKind::Ignore);
+            assert(!unsupported.m_activated && !move.m_activated && f.manager.m_unkVector560.empty());
+            placeMovers(0); assert(o.m_positionX == 0);
+        }
+        beginMovers(); f.step(1, 1); assert(motionRunUncertain); placeMovers(0); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o});
+        EffectGameObject touch; touch.m_objectID = 901; touch.m_targetGroupID = 1; touch.m_moveOffset = {240, 0};
+        touch.m_isTouchTriggered = true; f.queue({&touch}); f.collect();
+        MotionForecastScope ordinary(true); beginMovers(true);
+        for (int i = 1; i <= 5; ++i) f.step(i, 100);
+        assert(!motionRunUncertain && motionForecast.limited && o.m_positionX == 0 && !touch.m_activated);
+        assert(motionScene.queue[0].touchBarrier); placeMovers(0); ++passed; // no invented touch activation
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o}); GroupCommandObject2 move; move.m_moveOffset = {240, 0};
+        f.manager.m_unkVector560 = {move}; f.collect();
+        // Even an invalid structural graph must not be executed by the input
+        // preview: only independently snapshotted observed poses may be used.
+        motionScene.groups[0].members.push_back(99999);
+        {
+            MotionForecastScope ordinary(true); beginMovers(true);
+            assert(!motionPreviewScene); f.step(1); checkMovingCoverage(&f.player, TICK);
+            assert(!motionRunUncertain && motionForecast.limited && o.m_positionX == 0);
+            assert(!moverChangesPosition(movers[0])); placeMovers(0);
+        }
+        motionTimeline.reset(motionScene, {TICK / 60.0, 1, false});
+        beginMovers(); f.step(1); assert(motionRunUncertain); placeMovers(0); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o}); GroupCommandObject2 move; move.m_moveOffset = {240, 0};
+        f.manager.m_unkVector560 = {move}; worldAlreadyAdvanced = true; f.collect();
+        {
+            MotionForecastScope ordinary(true); beginMovers(true); f.step(1); assert(o.m_positionX == 0);
+            f.step(2); assert(close(o.m_positionX, 1) && !motionRunUncertain && !motionForecast.limited); placeMovers(0);
+        }
+        buf.firstStep = 0.2f; worldAlreadyAdvanced = false; f.collect(); assert(!motionPreviewPrepared);
+        {
+            MotionForecastScope ordinary(true); beginMovers(true); f.step(1); assert(close(o.m_positionX, 0.2)); placeMovers(0);
+        } ++passed;
+    }
+    {
+        Fixture f; f.collect(); buf.simulating = true;
+        {
+            MotionForecastScope ordinary(true); beginMovers(true); unmodeledMotionEffect("fixture native callback");
+            assert(!motionRunUncertain && motionForecast.limited);
+        }
+        beginMovers(); unmodeledMotionEffect("fixture strict callback"); assert(motionRunUncertain); ++passed;
+    }
+    {
+        Fixture f; GameObject o; f.group(1, {&o}); GroupCommandObject2 move; move.m_moveOffset = {240, 0};
+        f.manager.m_unkVector560 = {move}; f.collect(); motionScene.truncated = true;
+        {
+            MotionForecastScope ordinary(true); beginMovers(true); f.step(1);
+            assert(close(o.m_positionX, 1) && !motionRunUncertain && motionForecast.limited && motionScene.truncated);
+            placeMovers(0);
+        }
+        motionTimeline.reset(motionScene, {TICK / 60.0, 1, false}); beginMovers(); f.step(1);
+        assert(motionRunUncertain); placeMovers(0); ++passed;
+    }
+    {
+        // A registered unsupported child marks strict coverage incomplete. It
+        // must NOT prematurely end group membership collection after group one.
+        Fixture f; GameObject a, b; b.setPosition({50, 0}); f.group(1, {&a}); f.group(2, {&b});
+        GroupCommandObject2 first; first.m_moveOffset = {240, 0}; auto second = first; second.m_targetGroupID = 2;
+        f.manager.m_unkVector560 = {first, second};
+        EffectGameObject unknown; unknown.m_objectID = 1935; unknown.m_isSpawnTriggered = true; f.group(3, {&unknown});
+        GJEffectManager::Callback registered; registered.m_targetGroupID = 3; f.manager.m_unkVector1e0.push_back(registered);
+        f.collect(); assert(motionScene.truncated && moverIndices.contains(&a) && moverIndices.contains(&b));
+        assert(motionScene.groups[0].members.size() == 1 && motionScene.groups[1].members.size() == 1);
+        assert(std::string(motionCollectionIssue) == "unsupported registered trigger dependency");
+        assert(motionUnsupportedTriggers.size() == 1 && motionUnsupportedTriggers[0].first == 1935);
+        {
+            MotionForecastScope ordinary(true); beginMovers(true); f.step(1);
+            assert(!motionRunUncertain && motionForecast.limited && close(a.m_positionX, 1) && close(b.m_positionX, 51)); placeMovers(0);
+        }
+        beginMovers(); f.step(1); assert(motionRunUncertain); placeMovers(0); ++passed;
     }
     std::cout << "motion adapter regressions: " << passed << " scenarios passed\n";
 }

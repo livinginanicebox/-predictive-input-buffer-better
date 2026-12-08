@@ -109,6 +109,23 @@ namespace moving_scene_policy {
             return true;
         }
     };
+    // A user-supplied edge may use an explicitly best-effort preview, just as
+    // ordinary buffering could before strict motion coverage was introduced.
+    // This COPY never weakens the scene used to justify automatic/literal input.
+    // Structural validation still applies: removing a coverage boundary is not
+    // permission to follow invalid indices or execute an oversized graph.
+    inline std::optional<Scene> inputPreview(Scene const& strict) {
+        Scene preview = strict;
+        preview.truncated = false;
+        for (auto& e : preview.events) if (e.kind == EventKind::Barrier) e.kind = EventKind::Ignore;
+        for (auto& q : preview.queue) if (q.touchBarrier) {
+            q.touchBarrier = false;
+            q.alreadyTouched = true; // do not invent activation from an X crossing
+        }
+        if (!preview.bounded()) return std::nullopt;
+        return preview;
+    }
+
     struct State {
         Pose pose;
         Vec previous;

@@ -1,4 +1,4 @@
-// Click Before Frames v2.103 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.104 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -471,7 +471,7 @@ namespace {
     // budget / skips orange, drift yellow.
     ccColor3B lineColor(std::string const& line) {
         auto starts = [&](char const* prefix) { return line.rfind(prefix, 0) == 0; };
-        if (starts("SAVED") || starts("MORE TIME")) return { 120, 255, 140 };
+        if (starts("SAVED") || starts("BUFFERED") || starts("MORE TIME")) return { 120, 255, 140 };
         if (starts("ORB") || starts("orb")) return { 90, 220, 255 };
         if (starts("AUTO")) return { 200, 150, 255 };
         if (starts("no save")) return { 175, 175, 190 };
@@ -1126,8 +1126,32 @@ namespace {
     std::vector<Mover> movers;
     std::unordered_map<GameObject*, size_t> moverIndices;
     std::unordered_set<GameObject*> checkedMovers;
+    // Strict is the default. Only an ordinary, physically supplied edge enters
+    // the resilient preview scope; guides/manual-route/auto-release override it.
+    struct MotionForecastState {
+        bool ordinary = false, limited = false;
+        char const* reason = "none";
+        void limit(char const* why) { if (!limited) reason = why; limited = true; }
+    };
+    MotionForecastState motionForecast;
+    struct MotionForecastScope {
+        MotionForecastState saved = motionForecast;
+        explicit MotionForecastScope(bool ordinary = false) { motionForecast = {ordinary, false, "none"}; }
+        ~MotionForecastScope() {
+            if (motionForecast.ordinary && motionForecast.limited && buf.explain)
+                say("motion forecast best effort: {} (unverified)", motionForecast.reason);
+            motionForecast = saved;
+        }
+    };
     moving_scene_policy::Scene motionScene;
     moving_scene_policy::Timeline motionTimeline;
+    std::optional<moving_scene_policy::Scene> motionPreviewScene;
+    moving_scene_policy::Timeline motionPreviewTimeline;
+    bool motionPreviewPrepared = false, motionPreviewActive = false;
+    char const* motionPreviewSceneIssue = nullptr;
+    char const* motionLastPreviewIssue = "none";
+    char const* motionCollectionIssue = "scene collection incomplete";
+    std::vector<std::pair<int, int>> motionUnsupportedTriggers; // bounded diagnostic sample: object ID, UID
     moving_scene_policy::SpatialIndex moverSpatial;
     std::vector<size_t> nearbyMovers;
     int motionTick = -1, motionHorizon = 0;
@@ -1158,7 +1182,13 @@ namespace {
         return fmt::format("motion scene: {} colliders, {} bodies, {} actions, {} events, {} pending | uncertain {} capped {} | cache {} hits {} branches {} | measured mismatches {} | last stop: {}\n",
             movers.size(), motionScene.bodies.size(), motionScene.actions.size(), motionScene.events.size(), motionScene.pending.size(),
             uncertain, motionScene.truncated, motionTimeline.cachedFrames(), motionTimeline.cacheHits, motionTimeline.rebuilds,
-            motionMismatches, motionLastIssue);
+            motionMismatches, motionLastIssue) + fmt::format("motion input preview: {} | cache {} hits {} branches {} | last limit: {} | collection limit: {}\n",
+                motionPreviewPrepared, motionPreviewTimeline.cachedFrames(), motionPreviewTimeline.cacheHits, motionPreviewTimeline.rebuilds,
+                motionLastPreviewIssue, motionScene.truncated ? motionCollectionIssue : "none") + [&] {
+                    std::string details;
+                    for (auto [id, uid] : motionUnsupportedTriggers) details += fmt::format(" obj {} uid {};", id, uid);
+                    return details.empty() ? std::string() : fmt::format("unsupported future trigger sample:{}\n", details);
+                }();
     }
 
     void invalidateMovingPrediction() { motionDirty = true; }
@@ -1166,6 +1196,9 @@ namespace {
     void clearMovingPrediction() {
         movers.clear(); moverIndices.clear(); checkedMovers.clear(); nearbyMovers.clear();
         motionScene = {}; motionTimeline = {}; moverSpatial = {};
+        motionPreviewScene.reset(); motionPreviewTimeline = {};
+        motionPreviewPrepared = motionPreviewActive = false; motionPreviewSceneIssue = nullptr;
+        motionCollectionIssue = "scene collection incomplete"; motionUnsupportedTriggers.clear();
         motionLayer = nullptr; motionTick = -1; motionHorizon = 0;
         motionDirty = true; motionRunUncertain = false;
     }
@@ -1173,6 +1206,7 @@ namespace {
     void forgetMovingObjects() {
         watched.clear(); movingNow.clear(); clearMovingPrediction();
         motionExpected.clear(); motionVerification.clear(); motionMismatches = 0; motionLastIssue = "none";
+        motionLastPreviewIssue = "none";
     }
 
     double nativeEase(double time, int style, double rate) {
@@ -1214,6 +1248,11 @@ namespace {
             id == 3606 || id == 3608 || id == 3612 || id == 3662;
     }
 
+    void motionCollectionLimit(char const* reason) {
+        if (!motionScene.truncated) motionCollectionIssue = reason;
+        motionScene.truncated = true;
+    }
+
     void collectMovers(PlayLayer* layer, int horizon = 0) {
         using namespace moving_scene_policy;
         using MotionEvent = moving_scene_policy::Event; // do not collide with geode::Event
@@ -1226,7 +1265,7 @@ namespace {
         motionTick = tickCount; motionLayer = layer; motionHorizon = coverage;
         motionPhase = buf.firstStep; motionStep = buf.tickLength; motionWorldAdvanced = worldAlreadyAdvanced; motionDirty = false;
         auto* manager = layer->m_effectManager;
-        if (!manager) { motionScene.truncated = true; motionTimeline.reset(motionScene, {motionStep / 60.0, motionPhase, motionWorldAdvanced}); return; }
+        if (!manager) { motionCollectionLimit("effect manager unavailable"); motionTimeline.reset(motionScene, {motionStep / 60.0, motionPhase, motionWorldAdvanced}); return; }
         motionScene.replaceRotation = manager->m_unk798;
         motionScene.vertical = layer->m_player1 && layer->m_player1->m_isSideways;
         auto channel = layer->m_gameState.m_currentChannel;
@@ -1247,7 +1286,7 @@ namespace {
         auto group = [&](int id) -> MotionIndex {
             if (id < 1 || id >= 10000) return NO_MOTION;
             if (auto it = groupIndices.find(id); it != groupIndices.end()) return it->second;
-            if (info.size() >= Limits::GROUPS) { motionScene.truncated = true; return NO_MOTION; }
+            if (info.size() >= Limits::GROUPS) { motionCollectionLimit("group snapshot capacity"); return NO_MOTION; }
             MotionIndex index = info.size(); groupIndices.emplace(id, index);
             GroupInfo g; g.id = id; info.push_back(std::move(g));
             Group model;
@@ -1258,9 +1297,9 @@ namespace {
         auto body = [&](GameObject* object) -> MotionIndex {
             if (!object || object == layer->m_player1 || object == layer->m_player2) return NO_MOTION;
             if (auto it = bodyIndices.find(object); it != bodyIndices.end()) return it->second;
-            if (bodies.size() >= Limits::BODIES) { motionScene.truncated = true; return NO_MOTION; }
+            if (bodies.size() >= Limits::BODIES) { motionCollectionLimit("body snapshot capacity"); return NO_MOTION; }
             Body b; b.base = motionPose(object);
-            if (!b.base.finite()) { motionScene.truncated = true; return NO_MOTION; }
+            if (!b.base.finite()) { motionCollectionLimit("non-finite native body pose"); return NO_MOTION; }
             b.lastPosition = {object->m_lastPosition.x, object->m_lastPosition.y};
             // m_positionX/Y are native positions, NOT hitbox centres. Only
             // area offsets are removed by native centred transforms; GD's own
@@ -1315,7 +1354,7 @@ namespace {
                     if (native.m_centerGroupID > 0 && !pivot) { info[target].unknown = true; continue; }
                 }
             }
-            if (motionScene.actions.size() >= Limits::ACTIONS) { motionScene.truncated = true; break; }
+            if (motionScene.actions.size() >= Limits::ACTIONS) { motionCollectionLimit("active action snapshot capacity"); break; }
             describe(a, pivot); motionScene.actions.push_back(a);
         }
         // Player/camera/dynamic/area/keyframe dependencies are not disguised as
@@ -1334,17 +1373,17 @@ namespace {
         std::function<MotionIndex(EffectGameObject*, int)> event;
         std::function<std::vector<MotionIndex>(int, int)> spawnMembers;
         auto appendEvent = [&](MotionEvent e) -> MotionIndex {
-            if (motionScene.events.size() >= Limits::EVENTS) { motionScene.truncated = true; return NO_MOTION; }
+            if (motionScene.events.size() >= Limits::EVENTS) { motionCollectionLimit("trigger graph capacity"); return NO_MOTION; }
             MotionIndex i = motionScene.events.size(); motionScene.events.push_back(std::move(e)); return i;
         };
         size_t graphLinks = 0;
         spawnMembers = [&](int id, int depth) {
             std::vector<MotionIndex> result;
-            if (depth > 32) { motionScene.truncated = true; return result; }
+            if (depth > 32) { motionCollectionLimit("spawn graph recursion depth"); return result; }
             auto* objects = motionGroup(layer, id);
             if (!objects) return result;
             for (auto* object : CCArrayExt<GameObject*>(objects)) {
-                if (++graphLinks > Limits::LINKS) { motionScene.truncated = true; break; }
+                if (++graphLinks > Limits::LINKS) { motionCollectionLimit("trigger graph link capacity"); break; }
                 auto* trigger = typeinfo_cast<EffectGameObject*>(object);
                 if (!trigger || !trigger->m_isSpawnTriggered) continue;
                 auto i = event(trigger, depth + 1); if (i != NO_MOTION) result.push_back(i);
@@ -1354,7 +1393,7 @@ namespace {
         event = [&](EffectGameObject* trigger, int depth) -> MotionIndex {
             if (!trigger) return NO_MOTION;
             if (auto it = eventIndices.find(trigger); it != eventIndices.end()) return it->second;
-            if (depth > 32) { motionScene.truncated = true; return NO_MOTION; }
+            if (depth > 32) { motionCollectionLimit("spawn graph recursion depth"); return NO_MOTION; }
             MotionEvent e; e.source = trigger->m_uniqueID; e.control = trigger->m_controlID;
             e.sourceBody = body(trigger); e.once = !trigger->m_isMultiTriggered;
             e.used = trigger->m_activated || trigger->m_activatedByPlayer1 || trigger->m_activatedByPlayer2;
@@ -1423,7 +1462,7 @@ namespace {
                     if (!e.byControl) {
                         if (auto* objects = motionGroup(layer, trigger->m_targetGroupID)) {
                             for (auto* object : CCArrayExt<GameObject*>(objects)) {
-                                if (++graphLinks > Limits::LINKS) { motionScene.truncated = true; break; }
+                                if (++graphLinks > Limits::LINKS) { motionCollectionLimit("trigger graph link capacity"); break; }
                                 e.sources.push_back(object->m_uniqueID);
                             }
                         }
@@ -1438,6 +1477,8 @@ namespace {
                 e.kind = EventKind::Barrier;
             }
             if (trigger->m_spawnTriggerDelay != 0.f) e.kind = EventKind::Barrier;
+            if (e.kind == EventKind::Barrier && motionUnsupportedTriggers.size() < 8)
+                motionUnsupportedTriggers.emplace_back(id, e.source);
             motionScene.events[index] = std::move(e); return index;
         };
         double band = 1600.0 + coverage * std::max(0.01f, motionStep) * 12.0;
@@ -1445,11 +1486,11 @@ namespace {
         if (auto* queue = layer->m_spawnObjects ? static_cast<CCArray*>(layer->m_spawnObjects->objectForKey(channel)) : nullptr) {
             int cursor = 0;
             if (auto it = layer->m_gameState.m_spawnChannelRelated0.find(channel); it != layer->m_gameState.m_spawnChannelRelated0.end()) cursor = it->second;
-            if (cursor < 0 || static_cast<unsigned>(cursor) > queue->count()) motionScene.truncated = true;
+            if (cursor < 0 || static_cast<unsigned>(cursor) > queue->count()) motionCollectionLimit("invalid native trigger queue cursor");
             for (unsigned i = static_cast<unsigned>(std::max(0, cursor)); i < queue->count(); ++i) {
-                if (motionScene.queue.size() >= Limits::EVENTS - 1) { motionScene.truncated = true; break; }
+                if (motionScene.queue.size() >= Limits::EVENTS - 1) { motionCollectionLimit("trigger queue snapshot capacity"); break; }
                 auto* trigger = typeinfo_cast<EffectGameObject*>(queue->objectAtIndex(i));
-                if (!trigger) { motionScene.truncated = true; break; }
+                if (!trigger) { motionCollectionLimit("unrecognized native trigger queue entry"); break; }
                 Vec at{trigger->m_speedStart.x, trigger->m_speedStart.y};
                 double reference = p1 ? (motionScene.vertical ? p1->getPosition().y : p1->getPosition().x) : 0.0;
                 double coordinate = motionScene.vertical ? at.y : at.x;
@@ -1468,7 +1509,7 @@ namespace {
         }
         for (auto const& native : manager->m_spawnTriggerActions) {
             if (native.m_finished) continue;
-            if (motionScene.pending.size() >= Limits::PENDING) { motionScene.truncated = true; break; }
+            if (motionScene.pending.size() >= Limits::PENDING) { motionCollectionLimit("pending spawn snapshot capacity"); break; }
             MotionIndex idx = NO_MOTION;
             bool children = native.m_gameObject == nullptr;
             if (native.m_spawnOrdered || !native.m_remapKeys.empty()) {
@@ -1480,7 +1521,7 @@ namespace {
                 spawn.children = spawnMembers(native.m_targetGroupID, 0); idx = appendEvent(std::move(spawn));
             }
             if (idx == NO_MOTION || !std::isfinite(native.m_duration) || !std::isfinite(native.m_deltaTime)) {
-                motionScene.truncated = true; continue;
+                motionCollectionLimit("missing or non-finite pending spawn"); continue;
             }
             Pending p; p.event = idx; p.remaining = native.m_duration - native.m_deltaTime;
             p.source = native.m_triggerUniqueID; p.control = native.m_controlID; p.children = children; p.paused = native.m_disabled;
@@ -1491,14 +1532,14 @@ namespace {
         // physical button, item count, game event, collision, RNG or timer outcome.
         std::unordered_set<MotionIndex> uncertainEvents;
         std::function<void(MotionIndex, int)> uncertainEvent = [&](MotionIndex index, int depth) {
-            if (index == NO_MOTION || depth > 32) { motionScene.truncated = true; return; }
+            if (index == NO_MOTION || depth > 32) { motionCollectionLimit("unsupported registered trigger graph depth"); return; }
             if (!uncertainEvents.insert(index).second) return;
             auto const& e = motionScene.events[index];
             auto mark = [&](MotionIndex g) { if (g != NO_MOTION) info[g].unknown = true; };
             if (e.kind == EventKind::Action) mark(e.action.target);
             else if (e.kind == EventKind::Toggle) mark(e.target);
             else if (e.kind == EventKind::Uncertain) { for (auto g : e.children) mark(g); return; }
-            else if (e.kind == EventKind::Barrier) { motionScene.truncated = true; return; }
+            else if (e.kind == EventKind::Barrier) { motionCollectionLimit("unsupported registered trigger dependency"); return; }
             else if (e.kind == EventKind::Control) {
                 auto matches = [&](int source, int control) { return e.byControl ? control == e.control :
                     std::find(e.sources.begin(), e.sources.end(), source) != e.sources.end(); };
@@ -1512,7 +1553,7 @@ namespace {
         };
         auto registration = [&](int id, std::vector<int> const& remap, bool toggles) {
             if (id <= 0) return;
-            if (!remap.empty()) { motionScene.truncated = true; return; }
+            if (!remap.empty()) { motionCollectionLimit("remapped registered trigger dependency"); return; }
             auto g = group(id); if (g == NO_MOTION) return;
             if (toggles) info[g].unknown = true;
             auto children = spawnMembers(id, 0);
@@ -1547,7 +1588,7 @@ namespace {
             auto* objects = motionGroup(layer, info[g].id);
             if (!objects) continue;
             for (auto* object : CCArrayExt<GameObject*>(objects)) {
-                if (++membershipWork > Limits::LINKS) { motionScene.truncated = true; break; }
+                if (++membershipWork > Limits::LINKS) { motionCollectionLimit("group membership snapshot capacity"); break; }
                 if (!object) continue;
                 groupObjects[g].push_back(object);
                 if (auto it = bodyIndices.find(object); it != bodyIndices.end()) memberships[it->second].push_back(g);
@@ -1556,7 +1597,10 @@ namespace {
                         object->m_positionY - pivot->m_positionY));
                 }
             }
-            if (motionScene.truncated) break;
+            // An unsupported registration lowers coverage, but is NOT a
+            // membership-work overflow. Continue collecting independent groups
+            // so the ordinary preview does not lose all later known movers.
+            if (membershipWork > Limits::LINKS) break;
         }
         // Conservative incoming reach, including dependencies. Cycles/unbounded
         // unsupported effects expand coverage instead of silently culling them.
@@ -1631,7 +1675,7 @@ namespace {
         for (MotionIndex i = 0; i < info.size(); ++i) if (ordered.insert(i).second) motionScene.moveOrder.push_back(i);
         for (auto* object : bodies) {
             if (!motionRelevant(object)) continue;
-            if (movers.size() >= WATCH_LIMIT) { motionScene.truncated = true; break; }
+            if (movers.size() >= WATCH_LIMIT) { motionCollectionLimit("collision mover snapshot capacity"); break; }
             // Materialize the REAL rect/OBB caches once. Every speculative write
             // after this snapshot (including oriented bounds) is restored.
             auto rect = object->getObjectRect();
@@ -1660,13 +1704,61 @@ namespace {
         return {r.getMinX() - padding, r.getMinY() - padding, r.getMaxX() + padding, r.getMaxY() + padding};
     }
 
-    void unmodeledMotionEffect(char const* reason) {
-        if (buf.simulating && buf.predictMovers) { motionRunUncertain = true; motionLastIssue = reason; }
+    void noteMotionPreviewLimit(char const* reason) {
+        motionForecast.limit(reason); motionLastPreviewIssue = motionForecast.reason;
     }
 
-    void beginMovers() {
+    char const* motionEstimateNote() {
+        return motionForecast.ordinary && motionForecast.limited ? " (motion estimate; unverified)" : "";
+    }
+
+    bool moverChangesPosition(Mover const& mover) {
+        // Read the timeline actually being placed, never a stale strict frame
+        // when the ordinary preview is active. Observed-only fallback has no
+        // timeline; compare its borrowed native position with previous position.
+        if (!motionPreviewActive || motionPreviewScene) {
+            if (auto const* frame = (motionPreviewActive ? motionPreviewTimeline : motionTimeline).current();
+                frame && !frame->barrier)
+                return frame->bodies[mover.body].pose.position != frame->bodies[mover.body].previous;
+        }
+        return moving_object_policy::Vec{mover.object->m_positionX, mover.object->m_positionY} !=
+            moving_object_policy::Vec{mover.object->m_lastPosition.x, mover.object->m_lastPosition.y};
+    }
+
+    moving_scene_policy::Timeline& currentMotionTimeline() {
+        return motionPreviewActive ? motionPreviewTimeline : motionTimeline;
+    }
+
+    void unmodeledMotionEffect(char const* reason) {
+        if (!buf.simulating || !buf.predictMovers) return;
+        if (motionPreviewActive) noteMotionPreviewLimit(reason);
+        else { motionRunUncertain = true; motionLastIssue = reason; }
+    }
+
+    void beginMovers(bool ordinary = false) {
         motionRunUncertain = false; motionLastIssue = "none";
-        if (buf.predictMovers) motionTimeline.begin();
+        motionPreviewActive = ordinary && buf.predictMovers;
+        if (!buf.predictMovers) return;
+        if (motionPreviewActive) {
+            if (!motionPreviewPrepared) {
+                motionPreviewScene = moving_scene_policy::inputPreview(motionScene);
+                if (motionPreviewScene)
+                    motionPreviewTimeline.reset(*motionPreviewScene, {motionStep / 60.0, motionPhase, motionWorldAdvanced});
+                if (!motionPreviewScene) motionPreviewSceneIssue = "incomplete scene; observed-motion preview only";
+                else if (motionScene.truncated) motionPreviewSceneIssue = motionCollectionIssue;
+                else {
+                    for (auto const& e : motionScene.events) if (e.kind == moving_scene_policy::EventKind::Barrier)
+                        motionPreviewSceneIssue = "unsupported future trigger (omitted from preview)";
+                    for (auto const& q : motionScene.queue) if (q.touchBarrier)
+                        motionPreviewSceneIssue = "touch-trigger future not known";
+                    for (auto const& b : motionScene.bodies) if (b.uncertain)
+                        motionPreviewSceneIssue = "unsupported or mismatched motion (observed preview)";
+                }
+                motionPreviewPrepared = true;
+            }
+            if (motionPreviewSceneIssue) noteMotionPreviewLimit(motionPreviewSceneIssue);
+        }
+        if (!motionPreviewActive || motionPreviewScene) currentMotionTimeline().begin();
     }
 
     void placeMovers(int step) {
@@ -1674,21 +1766,37 @@ namespace {
             for (auto const& mover : movers) mover.geometry.restore(*mover.object);
             return;
         }
-        auto const& frame = motionTimeline.next(nativeEase);
-        if (frame.barrier || frame.bodies.size() != motionScene.bodies.size()) {
-            motionRunUncertain = true; motionLastIssue = "unsupported trigger / scene coverage limit"; return;
+        moving_scene_policy::Frame const* frame = nullptr;
+        if (!motionPreviewActive || motionPreviewScene) {
+            frame = &currentMotionTimeline().next(nativeEase);
+            if (frame->barrier || frame->bodies.size() != motionScene.bodies.size()) {
+                motionRunUncertain = true; motionLastIssue = motionScene.truncated ? motionCollectionIssue : "motion engine / storage coverage limit"; return;
+            }
         }
+        moving_object_policy::StepTiming timing{motionStep / 60.0, motionPhase, motionWorldAdvanced};
         std::vector<moving_scene_policy::Bounds> boxes; boxes.reserve(movers.size());
         for (auto const& mover : movers) {
-            auto const& state = frame.bodies[mover.body];
+            moving_scene_policy::State observed;
+            if (!frame) {
+                auto const& b = motionScene.bodies[mover.body];
+                auto seconds = timing.secondsAt(step);
+                observed = {b.observed.at(b.base, seconds), seconds <= 0.0 ? b.lastPosition :
+                    b.observed.at(b.base, timing.secondsAt(step - 1)).position, b.enabledCounter, b.disabled, false};
+            }
+            auto const& state = frame ? frame->bodies[mover.body] : observed;
             mover.geometry.place(*mover.object, state.pose, state.previous, state.disabled, state.enabledCounter);
             auto bounds = motionBounds(mover.object->getObjectRect());
             if (!state.certain) {
-                // An observed fallback is useful geometry, NOT a bound on an
-                // unsupported future. Do not certify a distant unknown mover as
-                // harmless just because its guessed pose misses a local bucket.
-                constexpr double extent = std::numeric_limits<double>::max();
-                bounds = {-extent, -extent, extent, extent};
+                if (motionPreviewActive) {
+                    noteMotionPreviewLimit("unsupported or mismatched motion (observed preview)");
+                    bounds = motionBounds(mover.object->getObjectRect(), 8.0 + std::min(80.0, step * motionStep * 4.0));
+                }
+                else {
+                    // A finite guessed pose is NOT a bound for a strict safety
+                    // proof. Only ordinary physical-edge previews may use it.
+                    constexpr double extent = std::numeric_limits<double>::max();
+                    bounds = {-extent, -extent, extent, extent};
+                }
             }
             boxes.push_back(bounds);
         }
@@ -1697,8 +1805,10 @@ namespace {
 
     void moversAfterCollisions(PlayerObject* player1) {
         if (buf.predictMovers && player1) {
-            auto p = player1->getPosition(); motionTimeline.afterCollisions({p.x, p.y}, nativeEase);
-            if (!motionTimeline.coveredAfterCollisions()) {
+            if (motionPreviewActive && !motionPreviewScene) return;
+            auto& timeline = currentMotionTimeline();
+            auto p = player1->getPosition(); timeline.afterCollisions({p.x, p.y}, nativeEase);
+            if (!timeline.coveredAfterCollisions()) {
                 motionRunUncertain = true; motionLastIssue = "unsupported future trigger / coverage boundary";
             }
         }
@@ -1729,8 +1839,13 @@ namespace {
         auto query = moverQuery(player, dt); queryMovers(query);
         moving_object_policy::StepTiming timing{motionStep / 60.0, motionPhase, motionWorldAdvanced};
         if (timing.secondsAt(buf.simTick + 1) <= 0.0) return; // current real world pose is still known
+        // Unknown objects must block an automatic/literal safety certificate,
+        // not all ordinary user-input timing searches across the entire level.
+        if (motionPreviewActive) return;
         auto const* frame = motionTimeline.current();
-        if (!frame || frame->barrier) { motionRunUncertain = true; return; }
+        if (!frame || frame->barrier) {
+            motionRunUncertain = true; motionLastIssue = "motion frame missing / coverage boundary"; return;
+        }
         for (auto i : nearbyMovers) {
             auto const& mover = movers[i]; auto* object = mover.object;
             if (frame->bodies[mover.body].certain || object->m_isNoTouch ||
@@ -2203,6 +2318,19 @@ namespace {
         } literalInputGuard(literalInput);
         if (literalInput) releaseAfter = -1; // includes manual-route path views, not a guessed tap length
 
+        // Initialize motion coverage BEFORE priming any ghost inputs. In wave
+        // mode the pre-delay held state can itself invoke a player side effect;
+        // resetting coverage afterwards used to erase that uncertainty.
+        int total = delay + horizon;
+        auto motionDeadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double, std::milli>(std::max(0.0, buf.budgetMs)));
+        bool motionAborted = false;
+        collectMovers(layer, total);
+        bool ordinaryMotion = motionForecast.ordinary && !literalInput;
+        beginMovers(ordinaryMotion);
+        if (ordinaryMotion) motionDeadline = std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(std::max(0.0, buf.budgetMs)));
+
         bool second = dual && buf.ghost2 && p2;
         buf.haveRealRect = buf.ignoreTouching;
         buf.harmless.clear();
@@ -2263,7 +2391,6 @@ namespace {
         //  The ghost now simply mirrors the real player's button state, except in wave,
         //  which keeps the v4.6 behaviour above.)
 
-        int total = delay + horizon;
         int survived = 0;
         bool wasAirborne = false;
         int tick = 0;
@@ -2271,11 +2398,6 @@ namespace {
         bool safe = false;
         bool aborted = false;
 
-        auto motionDeadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double, std::milli>(std::max(0.0, buf.budgetMs)));
-        bool motionAborted = false;
-        collectMovers(layer, total);
-        beginMovers();
         for (; tick < total; ++tick) {
             if (buf.predictMovers && tick % 8 == 0 && std::chrono::steady_clock::now() > motionDeadline) {
                 motionLastIssue = "motion prediction time budget"; motionAborted = true; break;
@@ -2463,6 +2585,7 @@ namespace {
         if (buf.ghost2) {
             buf.ghost2->stopAllActions();
         }
+        motionPreviewActive = false;
         buf.simulating = false;
         return motionAborted ? 0 : safe ? horizon : survived;
     }
@@ -3664,7 +3787,7 @@ namespace {
             return false;
         }
         noteSave(layer, ticks);
-        say("TRAIN {} {}: {}t ({:g}f) early", what, down ? "press" : "release", ticks, ticks * TICK);
+        say("TRAIN {} {}: {}t ({:g}f) early{}", what, down ? "press" : "release", ticks, ticks * TICK, motionEstimateNote());
         if (buf.hintLabel) {
             buf.hintLabel->setString(fmt::format("{} {:g}f early", down ? "click" : "release", ticks * TICK).c_str());
             buf.hintLabel->stopAllActions();
@@ -3681,6 +3804,7 @@ namespace {
     // for a convenient same-direction click and never generates an absent release.
     std::optional<bool> interceptReplayGuide(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,
         bool down, float midTick, bool anyWave, bool mini) {
+        MotionForecastScope strictMotion;
         auto passAndPause = [&](std::string reason) -> std::optional<bool> {
             stopReplayGuide(layer, std::move(reason), true, false);
             buf.appliedInput = down;
@@ -4032,8 +4156,8 @@ namespace {
             return false;
         }
         noteSave(layer, extra);
-        say("SAVED queued {} +{}t ({:g}f): turn {}t after first, {}t clear", down ? "press" : "release", extra,
-            extra * TICK, foundInterval, std::max(0, foundRet - foundInterval));
+        say("{} queued {} +{}t ({:g}f): turn {}t after first, {}t clear{}", motionForecast.limited ? "BUFFERED" : "SAVED",
+            down ? "press" : "release", extra, extra * TICK, foundInterval, std::max(0, foundRet - foundInterval), motionEstimateNote());
         buf.shift += extra;
         queueInput(firstIn + foundInterval, down);
         return true;
@@ -4108,6 +4232,7 @@ namespace {
     // while both players stay on the ground until that same press can fire.
     std::optional<bool> interceptManualRoute(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,
         bool down, int early) {
+        MotionForecastScope strictMotion;
         if (!buf.manualRoute || !manual_route_policy::tapModes(p1, p2, dual)) return std::nullopt;
         auto pass = [&]() -> std::optional<bool> {
             if (buf.explain) say("pass {}: memory-route priority keeps physical timing", down ? "press" : "release");
@@ -4288,6 +4413,11 @@ namespace {
             return *correction;
         if (auto manual = interceptManualRoute(layer, p1, p2, dual, down, early))
             return *manual;
+
+        // Ordinary buffering is timing assistance for THIS physical edge. Missing
+        // world coverage lowers confidence; it must not disable buffering. This
+        // scope is deliberately AFTER guide/correction/manual-route precedence.
+        MotionForecastScope ordinaryMotion(true);
 
         if (down && buf.queue.empty()) {
             buf.releaseShift = 0;
@@ -4500,10 +4630,10 @@ namespace {
                 // v2.95: the orb path is judged against its own (longer) look-ahead, so the log
                 // and the save bookkeeping use that instead of the setting-sized one.
                 int orbNeed = orbJudged ? orbJudged : horizon;
-                std::string marginNote = buf.orbFragile ? " (fragile)" : "";
+                std::string marginNote = (buf.orbFragile ? std::string(" (fragile)") : std::string()) + motionEstimateNote();
                 if (buf.orbWasTiming) {
                     say("ORB timing +{}t ({:g}f): your click {}t -> {}t{}{}", k, k * TICK, buf.orbNowRet, orbLanded,
-                        orbLanded >= orbNeed ? std::string(" (clears the look-ahead)")
+                        orbLanded >= orbNeed ? std::string(motionForecast.limited ? " (estimated look-ahead)" : " (clears the look-ahead)")
                                              : fmt::format(" (your click dies at {}t, this one lives longer but still dies later)", buf.orbNowRet),
                         marginNote);
                 }
@@ -4580,7 +4710,7 @@ namespace {
         if (end == SimEnd::StopSearch && base == 0) {
             // Coverage/budget failure is not evidence that the player's literal
             // input dies. Never turn a zero-score unknown into a death-based save.
-            if (buf.explain) say("pass {}: prediction incomplete (no witnessed death)", down ? "press" : "release");
+            if (buf.explain) say("pass {}: forecast stopped: {} (no usable timing score)", down ? "press" : "release", motionLastIssue);
             buf.appliedInput = down;
             return false;
         }
@@ -4696,8 +4826,8 @@ namespace {
                 }
                 if (bestK > 0 && !buf.train) {
                     noteSave(layer, bestK);
-                    say("MORE TIME {}{} +{}t: crash t{} -> {} (died here {}x)", down ? "press" : "release", tickTag, bestK, crash0,
-                        bestCrash < 0 ? std::string("none") : fmt::format("t{}", bestCrash), spotAround(sliceOf(p1)).deaths);
+                    say("MORE TIME {}{} +{}t: crash t{} -> {} (died here {}x){}", down ? "press" : "release", tickTag, bestK, crash0,
+                        bestCrash < 0 ? std::string("none") : fmt::format("t{}", bestCrash), spotAround(sliceOf(p1)).deaths, motionEstimateNote());
                     decided(layer, p1, p2, dual, bestK, down, horizon, releaseAfter);
                     buf.shift = bestK;
                     queueInput(bestK - early, down);
@@ -4705,7 +4835,11 @@ namespace {
                 }
             }
             if (buf.explain) {
-                if (buf.baseEscape >= 0) {
+                if (motionForecast.limited) {
+                    say("pass {}{}: motion estimate reaches {}t, not a verified safe horizon ({})", down ? "press" : "release",
+                        tickTag, horizon, motionForecast.reason);
+                }
+                else if (buf.baseEscape >= 0) {
                     say("pass {}{}: safe only if you react by t{} (else crash at t{}){}", down ? "press" : "release", tickTag,
                         buf.baseEscape, buf.baseCrash, baseOrbs > 0 ? fmt::format(" - {} orb{} assumed clicked", baseOrbs, baseOrbs == 1 ? "" : "s") : "");
                 }
@@ -4804,8 +4938,9 @@ namespace {
             }
         }
         if (saved <= 0) {
-            say("no save: {}{} dies in {}t (max {}t, best +{}t -> {}t of {}){}", down ? "press" : "release", tickTag, base, maxDelay,
-                dbgBestK, dbgBestRet, horizon, !crashFixed ? "" : base < st(30) ? " - too late: waiting only makes it crash sooner" : " - same crash at any timing (next obstacle)");
+            say("no save: {}{} dies in {}t (max {}t, best +{}t -> {}t of {}){}{}", down ? "press" : "release", tickTag, base, maxDelay,
+                dbgBestK, dbgBestRet, horizon, !crashFixed ? "" : base < st(30) ? " - too late: waiting only makes it crash sooner" : " - same crash at any timing (next obstacle)",
+                motionEstimateNote());
             decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
             buf.appliedInput = down;
             return false;
@@ -4899,13 +5034,14 @@ namespace {
             releaseAfter = robotUsedHold;  // the path view / drift check show the hold that works
         }
         noteSave(layer, saved);
-        say("SAVED {}{} +{}t ({:g}f)  {}->{}  [max {}]{}", down ? "press" : "release", tickTag, saved, saved * TICK, base, landed, maxDelay,
+        say("{} {}{} +{}t ({:g}f)  {}->{}  [max {}]{}{}", motionForecast.limited ? "BUFFERED" : "SAVED", down ? "press" : "release", tickTag,
+            saved, saved * TICK, base, landed, maxDelay,
             lateSave ? fmt::format("  (best effort, crash t{})", landed)
             : fragileNote ? std::string("  (fragile)")
             : robustNote ? std::string("  (robust)")
             : fromMemory ? std::string("  (memory)")
             : cubeStyleWave && marginUsed ? std::string("  +margin")
-            : robotPress ? fmt::format("  hold {}t", robotUsedHold) : std::string());
+            : robotPress ? fmt::format("  hold {}t", robotUsedHold) : std::string(), motionEstimateNote());
         decided(layer, p1, p2, dual, saved, down, horizon, releaseAfter);
         buf.shift = saved;
         queueInput(saved - early, down);
@@ -4933,6 +5069,7 @@ namespace {
     // Auto-release is opt-in, and much stricter than delaying a physical edge.
     // Never replace a hold just because releasing postpones the same death.
     void tryAutoRelease(PlayLayer* layer, PlayerObject* p1) {
+        MotionForecastScope strictMotion;
         if (buf.temporaryBypass || buf.train || buf.manualRoute || buf.correctionQuiet > 0 || replayGuide.enabled ||
             (!buf.autoRelease && !buf.robotAutoRelease && !buf.dashAutoRelease) ||
             buf.autoReleased || layer->m_isPlatformer || (buf.practiceOnly && !layer->m_isPracticeMode)) return;
@@ -6533,10 +6670,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             auto moved = moverIndices.find(object);
             if (moved != moverIndices.end()) {
                 if (!checkedMovers.insert(object).second) continue;
-                if (auto const* frame = motionTimeline.current(); frame && !frame->barrier) {
-                    auto const& state = frame->bodies[movers[moved->second].body];
-                    if (buf.avoidMovers && state.pose.position != state.previous) buf.sawMover = true;
-                }
+                if (buf.avoidMovers && moverChangesPosition(movers[moved->second])) buf.sawMover = true;
             }
             // Mirror portals only change the camera. Keep predicting in world coordinates,
             // without forwarding them to the real layer or terminating the ghost path.

@@ -118,6 +118,11 @@ std::chrono::steady_clock::time_point clickStart;
 std::vector<int> movers;
 bool motionRunUncertain = false;
 char const* motionLastIssue = "none";
+@MOTION_FORECAST_STATE@
+bool motionPreviewActive = false;
+int dbgBestK = 0, dbgBestRet = -1;
+bool crashFixed = false;
+constexpr int SAME_CRASH_TRIES = 4;
 std::vector<std::string> motionPhases;
 int restores = 0, saves = 0;
 std::vector<std::pair<double,bool>> liveEvents;
@@ -128,14 +133,17 @@ struct Scenario {
     int mustPressAt = -1, requirePressBy = -1, contactFrom = -1, shiftedDiesAt = -1, moverAt = -1;
     bool shiftedHoldSurvives = false, shiftedReleaseDies = false, autoOrbWouldSave = false;
     int uncertainMotionAt = -1, barrierAt = -1, tailBarrierAt = -1, advanceBarrierAt = -1;
+    bool effectOnRelease = false;
 } scenario;
 
+void unsupportedMotion();
 void PlayerObject::pushButton(PlayerButton) {
     m_holdingButtons[1] = true;
     if (this == &ghost1) ghostEvents.emplace_back(buf.simTick, true);
     if (buf.simTick == scenario.mustPressAt) orbHit = true;
 }
 void PlayerObject::releaseButton(PlayerButton) {
+    if (buf.simulating && scenario.effectOnRelease) unsupportedMotion();
     m_holdingButtons[1] = false;
     if (this == &ghost1) ghostEvents.emplace_back(buf.simTick, false);
 }
@@ -144,21 +152,25 @@ GameObject* firstContactOrb(PlayerObject* p) { return p && p->m_touchingRings->c
 Rect coreOf(Rect r) { return r; }
 bool isFlying(PlayerObject* p) { return p && (p->m_isDart || p->m_isBird || p->m_isSwing); }
 void collectMovers(PlayLayer*, int horizon) { if (buf.predictMovers) motionPhases.push_back("collect:" + std::to_string(horizon)); }
-void beginMovers() { motionRunUncertain = false; }
+void beginMovers(bool ordinary = false) { motionRunUncertain = false; motionPreviewActive = buf.predictMovers && ordinary; }
+void unsupportedMotion() {
+    if (motionPreviewActive) motionForecast.limit("fixture unsupported motion");
+    else motionRunUncertain = true;
+}
 void placeMovers(int step) {
     motionPhases.push_back(step == 0 ? "restore" : "world");
-    if (step > 0 && buf.simTick == scenario.barrierAt) motionRunUncertain = true;
+    if (step > 0 && buf.simTick == scenario.barrierAt) unsupportedMotion();
 }
-void checkMovingCoverage(PlayerObject*, float) { if (buf.simTick == scenario.uncertainMotionAt) motionRunUncertain = true; }
+void checkMovingCoverage(PlayerObject*, float) { if (buf.simTick == scenario.uncertainMotionAt) unsupportedMotion(); }
 void moversAfterCollisions(PlayerObject*) {
     if (buf.predictMovers) {
         motionPhases.push_back("triggers");
-        if (buf.simTick == scenario.tailBarrierAt) motionRunUncertain = true;
+        if (buf.simTick == scenario.tailBarrierAt) unsupportedMotion();
     }
 }
 void advanceGhost(PlayerObject* p, float dt) {
     if (buf.predictMovers) motionPhases.push_back("player");
-    if (buf.simTick == scenario.advanceBarrierAt) { motionRunUncertain = true; buf.ghostDied = true; }
+    if (buf.simTick == scenario.advanceBarrierAt) { unsupportedMotion(); buf.ghostDied = true; }
     p->position.x += dt;
     p->m_isOnGround = buf.simTick >= scenario.groundFrom && buf.simTick < scenario.groundUntil;
     if (scenario.contactFrom >= 0 && buf.simTick >= scenario.contactFrom) p->storage.objects.insert(&orb);
@@ -210,7 +222,7 @@ void reset() {
     ghost2 = {}; ghost2.m_touchingRings = &ghost2.storage;
     layer = {}; level = {}; scenario = {};
     liveEvents.clear(); ghostEvents.clear(); movers.clear(); restores = saves = logs = 0;
-    motionRunUncertain = false; motionPhases.clear();
+    motionRunUncertain = motionPreviewActive = false; motionForecast = {}; motionPhases.clear();
     clickStart = std::chrono::steady_clock::now();
 }
 void startGuide(std::vector<gdr2::Input> inputs = {{10,1,false,true},{20,1,false,false},{40,1,false,true},{50,1,false,false}}) {
@@ -274,6 +286,50 @@ int main() {
     reset(); buf.predictMovers = true; movers.push_back(1); scenario.advanceBarrierAt = 0;
     { SimEnd end; assert(simulate(&layer, &real1, nullptr, false, 0, true, 1, -1, 1, &end) == 0);
       assert(end == SimEnd::StopSearch && !buf.ghostDied && motionPhases.back() == "restore"); } ++passed;
+
+    // Regression: uncertainty anywhere used to return zero + StopSearch for
+    // every ordinary press. Actual simulate + smallest-delay search must still
+    // find a timing for a physical edge, without weakening the strict default.
+    reset(); buf.predictMovers = true; movers.push_back(1); scenario.uncertainMotionAt = 0;
+    scenario.mustPressAt = 4; scenario.requirePressBy = 6;
+    {
+        MotionForecastScope ordinary(true);
+        SimEnd end;
+        int base = simulate(&layer, &real1, nullptr, false, 0, true, 20, -1, 20, &end);
+        assert(base == 6 && end == SimEnd::Ok && motionForecast.limited && buf.ghostDied);
+        int landed = 0;
+        int k = searchSmallest(20, 8, base, &landed, [&](int delay, int target, SimEnd* e) {
+            return simulate(&layer, &real1, nullptr, false, delay, true, 20, -1, target, e);
+        }, -1.0, false, true);
+        assert(k == 4 && landed == 20 && liveEvents.empty()); // actual full-horizon ordinary ground search
+        queueInput(k, true); assert(buf.queue.size() == 1 && buf.queue.front().down);
+    }
+    assert(!motionForecast.ordinary && !motionPreviewActive && !buf.simulating);
+    { SimEnd end; assert(simulate(&layer, &real1, nullptr, false, 0, true, 20, -1, 20, &end) == 0);
+      assert(end == SimEnd::StopSearch && !buf.ghostDied); } ++passed;
+    reset(); buf.predictMovers = true; scenario.barrierAt = 0;
+    { MotionForecastScope ordinary(true); assert(plainSimulation(20) == 20 && motionForecast.limited); } ++passed;
+    reset(); buf.predictMovers = true; scenario.tailBarrierAt = 0;
+    { MotionForecastScope ordinary(true); assert(plainSimulation(20) == 20 && motionForecast.limited); } ++passed;
+    reset(); buf.predictMovers = true; scenario.uncertainMotionAt = 0; buf.budgetMs = -1;
+    { MotionForecastScope ordinary(true); SimEnd end;
+      assert(simulate(&layer, &real1, nullptr, false, 0, true, 20, -1, 20, &end) == 0);
+      assert(end == SimEnd::StopSearch && !buf.ghostDied); } ++passed; // actual budgets still abort, not invented deaths
+    reset(); buf.predictMovers = true; scenario.uncertainMotionAt = 0; buf.manualRoute = true;
+    { MotionForecastScope ordinary(true); SimEnd end;
+      assert(simulate(&layer, &real1, nullptr, false, 0, true, 20, -1, 20, &end) == 0);
+      assert(end == SimEnd::StopSearch && !motionForecast.limited); } ++passed; // literal modes cannot borrow preview confidence
+
+    reset(); buf.predictMovers = true; buf.waveV46 = true; real1.m_isDart = true;
+    scenario.effectOnRelease = true;
+    { SimEnd end;
+      assert(simulate(&layer, &real1, nullptr, false, 2, true, 20, -1, 20, &end) == 0);
+      assert(end == SimEnd::StopSearch && !buf.ghostDied); } ++passed; // pre-delay priming cannot erase a strict coverage failure
+    reset(); buf.predictMovers = true; buf.waveV46 = true; real1.m_isDart = true;
+    scenario.effectOnRelease = true;
+    { MotionForecastScope ordinary(true); SimEnd end;
+      assert(simulate(&layer, &real1, nullptr, false, 2, true, 20, -1, 20, &end) == 20);
+      assert(end == SimEnd::Ok && motionForecast.limited); } ++passed;
 
     reset(); scenario.dieAt = 70; buf.captureKiller = true;
     assert(plainSimulation() == 70 && buf.baseTouchedDown && buf.baseTouchTick == 9); ++passed;
@@ -366,6 +422,14 @@ int main() {
     tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased && !buf.ghostDied); ++passed;
     prepareAuto(); buf.predictMovers = true; scenario.tailBarrierAt = 20;
     tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed; // witnessed hold death, but incomplete release route
+    prepareAuto(); buf.predictMovers = true; scenario.uncertainMotionAt = 0;
+    { MotionForecastScope ordinary(true); tryAutoRelease(&layer, &real1);
+      assert(liveEvents.empty() && !buf.autoReleased && motionForecast.ordinary && !motionForecast.limited); } ++passed;
+    prepareAuto(); buf.predictMovers = true; scenario.tailBarrierAt = 20;
+    { MotionForecastScope ordinary(true); tryAutoRelease(&layer, &real1);
+      assert(liveEvents.empty() && !buf.autoReleased); } ++passed; // a release preview must still cover its whole horizon
+    reset(); startGuide(); setFrame(7); buf.predictMovers = true; scenario.uncertainMotionAt = 0;
+    { MotionForecastScope ordinary(true); assert(!physical(true) && !replayGuide.cursor.running && buf.queue.empty()); } ++passed;
     prepareAuto(); scenario.releaseDiesAt = 20;
     tryAutoRelease(&layer, &real1); assert(liveEvents.empty() && !buf.autoReleased); ++passed;
     prepareAuto(); tryAutoRelease(&layer, &real1);

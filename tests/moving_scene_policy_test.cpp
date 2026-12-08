@@ -219,6 +219,38 @@ static void spawnsTogglesAndLimits() {
     }
     assert(t.cachedFrames() == Limits::CACHE_CELLS / s.bodies.size());
 }
+static void ordinaryInputPreview() {
+    auto exact = simple(); exact.truncated = true;
+    exact.actions = {move(0, {100, 0})}; exact.bodies[1].uncertain = true;
+    Event barrier; barrier.kind = EventKind::Barrier;
+    Event uncertain; uncertain.kind = EventKind::Uncertain; uncertain.children = {0};
+    exact.events = {barrier, uncertain};
+    exact.queue = {{0, {0, 0}, false}, {1, {1, 0}, true}};
+    auto preview = inputPreview(exact);
+    assert(preview && preview->bounded() && !exact.bounded());
+    assert(exact.events[0].kind == EventKind::Barrier && exact.queue[1].touchBarrier && !exact.queue[1].alreadyTouched);
+    assert(preview->events[0].kind == EventKind::Ignore && preview->events[1].kind == EventKind::Uncertain);
+    assert(preview->queue[1].alreadyTouched && !preview->queue[1].touchBarrier && preview->bodies[1].uncertain);
+    Timeline strict, ordinary;
+    strict.reset(exact, {0.01, 1, false}); strict.begin(); assert(strict.next(ease).barrier);
+    ordinary.reset(*preview, {0.01, 1, false}); ordinary.begin();
+    for (int i = 1; i <= 8; ++i) {
+        auto const& frame = ordinary.next(ease); assert(!frame.barrier && !frame.bodies[1].certain);
+        same(frame.bodies[0].pose.position, {10.0 + i, 0}); // known motion still advances
+        ordinary.afterCollisions({static_cast<double>(i), 0}, ease); assert(ordinary.coveredAfterCollisions());
+    }
+    // A preview relaxes coverage only, NEVER bounds/indices/graph validation.
+    auto invalid = exact; invalid.groups[0].members.push_back(999); assert(!inputPreview(invalid));
+    invalid = exact; invalid.queue[0].event = 99; assert(!inputPreview(invalid));
+    invalid = exact; invalid.events.resize(Limits::EVENTS + 1); assert(!inputPreview(invalid));
+    invalid = exact; invalid.moveOrder = {0, 0}; assert(!inputPreview(invalid));
+    invalid = exact; invalid.pending = {{99, 0}}; assert(!inputPreview(invalid));
+    invalid = exact; invalid.queue[0].at.x = std::numeric_limits<double>::infinity(); assert(!inputPreview(invalid));
+    // Ordinary estimates still stop at the same bounded work/step limits.
+    ordinary.reset(*preview, {0.01, 1, false}); ordinary.begin();
+    for (int i = 0; i < Limits::STEPS; ++i) { assert(!ordinary.next(ease).barrier); ordinary.afterCollisions({}, ease); }
+    assert(ordinary.next(ease).barrier);
+}
 static void verificationAndReversals() {
     Verification v;
     Pose expected{{100, 20}, 359.99, 12};
@@ -318,5 +350,5 @@ static void denseStress() {
 }
 int main() {
     activeAndPhase(); compoundTransforms(); followsAndControls(); futureAndBranches();
-    spawnsTogglesAndLimits(); verificationAndReversals(); randomizedBranchOracle(); spatial(); denseStress();
+    spawnsTogglesAndLimits(); ordinaryInputPreview(); verificationAndReversals(); randomizedBranchOracle(); spatial(); denseStress();
 }

@@ -42,6 +42,11 @@ blocks = {
     "GUIDE_PREDICTION": extract("    struct GuidePrediction {", True),
     "MANUAL_PREDICTION": extract("    struct ManualRoutePrediction {", True),
 }
+blocks["MOTION_FORECAST_STATE"] = "\n".join([
+    extract("    struct MotionForecastState {", True),
+    "MotionForecastState motionForecast;",
+    extract("    struct MotionForecastScope {", True),
+])
 functions = [
     "    void resetPending() {",
     "    double replayFrame(PlayLayer* layer) {",
@@ -54,6 +59,8 @@ functions = [
     "    void releaseAutoClicks() {",
     "    int simulate(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int releaseAfter,\n",
     "    double clickMs() {",
+    "    bool sameCrash(int k, int ret, int base, int& streak) {",
+    "    int searchSmallest(int horizon, int maxDelay, int base, int* landed, std::function<int(int, int, SimEnd*)> const& score,\n",
     "    std::optional<bool> interceptReplayGuide(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,\n",
     "    void queueInput(int ticks, bool down) {",
     "    std::optional<bool> interceptCorrection(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual,\n",
@@ -78,6 +85,15 @@ assert intercept.index("interceptReplayGuide(") < intercept.index("interceptCorr
 assert intercept.index("interceptCorrection(") < intercept.index("interceptManualRoute(")
 assert intercept.index("interceptManualRoute(") < intercept.index("prediction_policy::passOrbPress(")
 assert intercept.index("interceptManualRoute(") < intercept.index("rescueQueuedTurn(")
+assert intercept.index("interceptManualRoute(") < intercept.index("MotionForecastScope ordinaryMotion(true)")
+assert intercept.index("MotionForecastScope ordinaryMotion(true)") < intercept.index("alignOrb(")
+assert 'motionForecast.limited ? "BUFFERED" : "SAVED"' in intercept
+assert "motion estimate reaches" in intercept
+assert "forecast stopped: {}" in intercept
+assert "motionEstimateNote()" in intercept
+for name in ("interceptReplayGuide", "interceptManualRoute", "tryAutoRelease"):
+    body = next(extract(signature) for signature in functions if f"{name}(" in signature)
+    assert "MotionForecastScope strictMotion;" in body
 assert "bool previouslyHeld = buf.realInput;" in intercept
 assert intercept.index("bool previouslyHeld = buf.realInput;") < intercept.index("buf.realInput = down;")
 assert "buf.releaseShift" not in intercept[intercept.index("if (!buf.queue.empty() && anyWave"):], "A delivered tap must not blindly shift a later physical release"

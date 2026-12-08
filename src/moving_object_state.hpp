@@ -28,7 +28,7 @@ namespace moving_object_state {
         using Box = std::remove_pointer_t<decltype(std::declval<Object>().m_orientedBox)>;
         template <typename... T> static auto copy(std::tuple<T&...> const& tuple) { return std::tuple<T...>(tuple); }
         static auto fields(Object& o) {
-            return std::tie(o.m_positionX, o.m_positionY, o.m_lastPosition, o.m_objectRect, o.m_textureRect,
+            return std::tie(o.m_positionX, o.m_positionY, o.m_obPosition, o.m_lastPosition, o.m_objectRect, o.m_textureRect,
                 o.m_positionXOffset, o.m_positionYOffset, o.m_rotationXOffset, o.m_rotationYOffset, o.m_unk2A8, o.m_unk2B0,
                 o.m_unmodifiedPositionX, o.m_unmodifiedPositionY, o.m_startPosition, o.m_startRotationX, o.m_startRotationY,
                 o.m_isDirty, o.m_isObjectPosDirty, o.m_isUnmodifiedPosDirty, o.m_isObjectRectDirty, o.m_isOrientedBoxDirty,
