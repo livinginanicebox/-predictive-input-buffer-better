@@ -1,4 +1,3 @@
 # local scratch (syntax harness, span maps) - not part of the mod
 scratch/
 build/
-buildlogs/
