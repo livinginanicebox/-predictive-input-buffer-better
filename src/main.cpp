@@ -344,6 +344,9 @@ namespace {
 
     std::string stageText();
 
+    // v2.96: the held-click search (below the queue helpers' definitions) needs this early.
+    void queueInput(int ticks, bool down);
+
     // v2.23 unlocked FPS: GD runs round(max(1, frameTime * 240)) physics steps per frame,
     // so only 60 / 120 / 240 FPS give 240 steps a second (144 FPS -> 288, 360 FPS -> 360).
     // Every window in this mod was written in 240-per-second ticks, so at other frame rates
