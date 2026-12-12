@@ -126,4 +126,77 @@ namespace prediction_policy {
         return chain > 0 ? std::min(horizon + chain * perOrb, cap) : horizon;
     }
 
+    // ---- v2.96: corner jumps, robot holds, orb clicks, holding onto a save ---------------
+
+    // Corner jumps (the "early early" click on a spike / block corner) come in every shape:
+    // late by a tick (jump at the edge), very early (stop / hop / keep it a short jump), or so
+    // early that even the full F6 delay is not enough. The robot is the worst case of all: the
+    // jump does not get shorter when you let go, it gets taller, so the wrong hold length turns
+    // every robot press into a different arc.
+
+    // How much extra look-ahead an input that stops the player dead needs: zero speed the whole
+    // look-ahead means the ghost never reaches the corner, so "safe" would be a lie. The check
+    // makes the run step further until the ghost is moving again.
+    constexpr bool stoppedRun(bool stillStopped, int extra, int cap) {
+        return stillStopped && extra < cap;
+    }
+
+    // ---- robot ----
+    // Hold lengths a robot press is tried with, as a multiple of the x distance covered while
+    // holding (a robot jump is ~92 ticks, and its height is quadratic in the hold). Both sides of
+    // your usual hold are tried, and the usual hold's neighbours are tried first: the smallest
+    // hold change that fixes the jump is the one you can actually produce (shorter only with
+    // robot auto-release; longer always - the release itself gets buffered too).
+    constexpr float ROBOT_HOLD_FRACTIONS[] = { 0.14f, 0.22f, 0.33f, 0.50f, 0.72f, 1.0f, 1.45f };
+    constexpr int ROBOT_HOLD_FRACTIONS_COUNT = 7;
+
+    inline bool robotHoldReachable(int hold, int usual, int maxDelay, bool autoRelease) {
+        if (hold <= 0 || hold > 240) {
+            return false;
+        }
+        // a longer hold than usual needs the extra ticks to come from the buffered release
+        if (hold > usual + maxDelay) {
+            return false;
+        }
+        // nothing can make you let go sooner than you do, unless auto-release does it for you
+        return autoRelease || hold >= usual - 1;
+    }
+
+    inline int robotHoldCandidate(int fraction, int usual) {
+        if (fraction < 0 || fraction >= ROBOT_HOLD_FRACTIONS_COUNT || usual <= 0) {
+            return 0;
+        }
+        float scaled = static_cast<float>(usual) * ROBOT_HOLD_FRACTIONS[fraction] + 0.5f;
+        int hold = static_cast<int>(scaled);
+        return hold < 4 ? 4 : (hold > 240 ? 240 : hold);
+    }
+
+    // ---- orbs ----
+    // An orb whose first touch is exactly on the far edge of the alignment reach was never
+    // looked at (the old scan stopped just before it), so an early orb click a few frames
+    // ahead - the "jump onto the corner orb" case - was treated as if there was no orb at all.
+    constexpr bool orbInReach(int touch, int reach, bool onOrbNow) {
+        return onOrbNow || (touch >= 0 && touch <= reach + 1);
+    }
+
+    // ---- holding onto a save ----
+    // A delayed press / release must actually be delivered. If the ghost dies (or a portal ends
+    // the prediction) before the tick the input would fire, there is no save: the input never
+    // happens and you die without it. The search reports exactly that as "stop searching", so a
+    // chosen run that stopped there is not a save and must not be queued up behind the death.
+    // A missing ghost fires nothing either, so it can't prove a save.
+    constexpr bool saveDelivered(bool ghostPresent, bool stoppedBeforeInputFired) {
+        return ghostPresent && !stoppedBeforeInputFired;
+    }
+
+    // ---- release precision ----
+    // Holding longer is one tick at a time; letting go sooner is not something the buffer can
+    // ask for by itself. Ticks of the save's room on the later side are added until the release
+    // itself can't be missed (low latency / small stages stay exact).
+    constexpr int releaseSlack(int room, int allow) {
+        if (room <= 0 || allow <= 0) {
+            return 0;
+        }
+        return room < allow ? room : allow;
+    }
 }

@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2081"
 	},
-	"version": "v2.95.0",
+	"version": "v2.96.0",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -162,6 +162,34 @@
 			"name": "Robot auto-release",
 			"description": "While you hold a robot jump, if holding longer would crash within the auto-release window and letting go survives, the mod lets go for you. Your own release is then ignored. Practice mode only, unless 'Auto-release in normal runs' is on.",
 			"default": false
+		},
+		"hold-undelivered": {
+			"type": "bool",
+			"name": "Hold clicks that would die",
+			"description": "When the search can't find a timing that saves your click (corner jumps, frame-perfect orb clicks), the click isn't handed to the game unchanged. It is held, and the same judgement runs again on every tick of your run - one tick closer to the corner each time - until it is safe or the stage's max delay runs out. This is what makes a barely-working buffer actually buffer: you get the tick where the click works instead of the one where it doesn't. Off = the old behaviour (your click goes through untouched).",
+			"default": true
+		},
+		"deliver-search-ticks": {
+			"type": "int",
+			"name": "Held clicks: max search (ticks)",
+			"description": "How many ticks a held click may be searched again before it is given to the game anyway (4 ticks = 1 frame at 60fps, 240 = 1 second). Bigger = the click can wait much longer for a corner (early early clicks), at the cost of a little prediction time per tick while it waits.",
+			"default": 120,
+			"min": 4,
+			"max": 240
+		},
+		"ground-release-shift": {
+			"type": "bool",
+			"name": "Buffer grounded robot releases",
+			"description": "Off (default): a robot release made on the ground reaches the game untouched - the game swallows an early let-go on the ground, so holding it back only makes your next press late. On: grounded releases are predicted and delayed like airborne ones.",
+			"default": false
+		},
+		"robot-release-slack": {
+			"type": "int",
+			"name": "Robot: release safety (ticks)",
+			"description": "A robot save also holds a few ticks longer than the hold that was predicted safe, when the save has that much room left. Holding one tick too long is still fine, letting go one tick early is not - so this makes the buffered release itself impossible to miss (the click-save version of a corner jump). 0 = let go at exactly the predicted hold. Up to 24.",
+			"default": 6,
+			"min": 0,
+			"max": 24
 		},
 		"level-memory": {
 			"type": "bool",

@@ -1,5 +1,6 @@
 #include "../src/prediction_policy.hpp"
 #include <cassert>
+#include <cmath>
 
 struct Player {
     bool m_isDart;
@@ -7,6 +8,7 @@ struct Player {
 };
 
 int main2();
+int main3();
 
 int main() {
     using namespace prediction_policy;
@@ -94,5 +96,55 @@ int main2() {
     assert(orbChainLookahead(142, 1, 24, 260) == 166);
     assert(orbChainLookahead(142, 4, 24, 260) == 238);
     assert(orbChainLookahead(240, 4, 24, 260) == 260);  // capped for big stages
+    return main3();
+}
+
+// v2.96: robot hold windows, orb reach, deliverability, stopped runs, release slack.
+int main3() {
+    using namespace prediction_policy;
+
+    // A held / stopped run is only "safe" again once the ghost really moves.
+    assert(stoppedRun(true, 0, 48));
+    assert(stoppedRun(true, 47, 48));
+    assert(!stoppedRun(false, 0, 48));
+    assert(!stoppedRun(true, 48, 48));
+
+    // Robot holds: reachable = usual, up to +maxDelay (the release is buffered too), and
+    // shorter only with auto-release. One tick of slack, nothing more.
+    assert(robotHoldReachable(20, 20, 16, false));
+    assert(robotHoldReachable(36, 20, 16, false));   // a longer hold is reachable
+    assert(!robotHoldReachable(40, 20, 16, false));  // too far past the stage's max delay
+    assert(robotHoldReachable(19, 20, 16, false));   // measurement slack
+    assert(!robotHoldReachable(8, 20, 16, false));   // shorter than you can let go
+    assert(robotHoldReachable(8, 20, 16, true));     // auto-release can do it
+    assert(!robotHoldReachable(0, 20, 16, true));
+    assert(!robotHoldReachable(300, 20, 400, true)); // never past the hold ceiling
+
+    // Hold candidates cover both sides of your usual hold and grow with it.
+    int shortUsual = 10, longUsual = 80;
+    assert(robotHoldCandidate(0, shortUsual) < robotHoldCandidate(5, shortUsual));
+    assert(robotHoldCandidate(5, longUsual) > robotHoldCandidate(0, longUsual));
+    // a long hold reaches far past 45 ticks (the old list's ceiling)
+    assert(robotHoldCandidate(5, longUsual) > 45);
+    assert(robotHoldCandidate(0, 1) == 4);   // never a zero-length hold
+    assert(robotHoldCandidate(0, 0) == 0);
+    assert(robotHoldCandidate(5, 100000) == 240);
+
+    // Orb reach: the far edge is inclusive now, and +1 tick of probe rounding.
+    assert(orbInReach(33, 32, false));
+    assert(!orbInReach(35, 32, false));
+    assert(orbInReach(99, 0, true));   // already standing in an orb
+    assert(!orbInReach(-1, 32, false)); // no orb at all
+    // A delayed input only counts when it actually fires (the run stopped before it = no save).
+    assert(saveDelivered(true, false));
+    assert(!saveDelivered(true, true));   // died before the input could fire
+    assert(!saveDelivered(false, false)); // no ghost, no prove
+
+    // Release slack: never negative, never more than the save's room.
+    assert(releaseSlack(10, 6) == 6);
+    assert(releaseSlack(3, 6) == 3);
+    assert(releaseSlack(0, 6) == 0);
+    assert(releaseSlack(-5, 6) == 0);
+    assert(releaseSlack(10, 0) == 0);  // low latency: exactly the predicted hold
     return 0;
 }

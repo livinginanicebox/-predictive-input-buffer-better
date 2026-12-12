@@ -1,4 +1,4 @@
-// Click Before Frames v2.95 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.96 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -246,6 +246,7 @@ namespace {
         bool autoRelease = false;    // v2.4: wave auto-release (practice mode only)
         int autoWindow = 6;          // v2.4: hold must die within this many ticks to auto-release
         bool autoReleased = false;   // v2.4: we released for you; your real release is swallowed
+        bool robotHeldInflight = false;  // v2.96: a robot hold overlapped an auto-release (not a real hold)
         int spamGap = 16;            // v2.5.2: inputs closer than this (ticks) count toward wave spam
         bool waveMargin = true;      // v2.10: center wave saves in the safe window (1 tick of room)
         bool waveV46 = false;        // v2.7: use the old v4.6 wave rules instead of the cube-style ones
@@ -310,6 +311,10 @@ namespace {
         bool learn = true;           // v2.13: per-level memory learned from your runs
         bool fullState = true;       // v2.11.1: copy the full v2.8 player state into the ghost
         int orbWindow = 16;          // v2.6: how far ahead (ticks) an orb may be for that
+        int releaseSlack = 6;        // v2.96: ticks of a save's room given to a robot release
+        bool holdUndelivered = true; // v2.96: a click the search knew dies is searched again, not passed
+        bool groundReleaseShift = false;  // v2.96: off = grounded robot releases pass (GD swallows them)
+        int deliverRoom = 120;       // v2.96: how long a rescue-less click may be searched again
         int simTick = 0;             // v2.6: tick of the current run
         GameObject* firstOrb = nullptr; // first orb encountered by this ghost run
         GameObject* usedOrb = nullptr;  // first orb actually activated by this ghost run
@@ -326,6 +331,15 @@ namespace {
         std::unordered_set<GameObject*> simUsed;
         wave_rescue_policy::GravityPortalTracker<GameObject> gravityPortals;
         std::vector<ObjSnapshot> snapshots;
+
+        // v2.96: the last save could not be delivered (the ghost died before the chosen tick),
+        // so the click is held in the queue and searched again every tick from its new spot
+        // instead of being passed to the game as a certain death.
+        bool pendingSearch = false;
+        int pendingAge = 0;
+        int pendingBase = 0;
+        bool resolveRunning = false;  // v2.96: a held click is being resolved for a new press
+        int sinceResolve = 998;       // v2.96: ticks since the last resolve (the queued +1t is ours)
     } buf;
 
     std::string stageText();
@@ -459,10 +473,20 @@ namespace {
         return p && (p == buf.ghost1 || p == buf.ghost2);
     }
 
+    // v2.96: one place for "is the second player part of this prediction". Two-player levels
+    // have someone else on P2, so it is never simulated there.
+    bool isDual(PlayLayer* layer) {
+        return layer && !(layer->m_level && layer->m_level->m_twoPlayerMode) && layer->m_gameState.m_isDualMode && layer->m_player2;
+    }
+
     void resetPending() {
         buf.queue.clear();
         buf.shift = 0;
         buf.releaseShift = 0;
+        buf.pendingSearch = false;
+        buf.pendingAge = 0;
+        buf.pendingBase = 0;
+        buf.sinceResolve = 998;
     }
 
     // v2.75: "F6", "G", "7", "None" -> key code (0 = unbound)
@@ -547,6 +571,10 @@ namespace {
         buf.waveV46 = mod->getSettingValue<bool>("wave-v46");
         buf.waveMargin = mod->getSettingValue<bool>("wave-safety-margin") && !buf.lowLatency;
         buf.orbWindow = static_cast<int>(mod->getSettingValue<int64_t>("orb-align-ticks"));
+        buf.releaseSlack = static_cast<int>(mod->getSettingValue<int64_t>("robot-release-slack"));
+        buf.holdUndelivered = mod->getSettingValue<bool>("hold-undelivered");
+        buf.groundReleaseShift = mod->getSettingValue<bool>("ground-release-shift");
+        buf.deliverRoom = static_cast<int>(mod->getSettingValue<int64_t>("deliver-search-ticks"));
         // v2.71 performance mode: for PCs that drop frames on clicks. Shorter searches, no
         // extra robustness runs off, and the debug runs (drift check, live path view) off.
         // v2.86: performance mode no longer switches orb timing off behind your back - the
@@ -685,6 +713,7 @@ namespace {
         watched.clear();
         drift.active = false;
         resetPending();
+        buf.sinceResolve = 998;
     }
 
     // PERF: v1 created ghosts with the PlayLayer as their parent layer and put them in
@@ -951,6 +980,15 @@ namespace {
         if (down) {
             pressTick = tickCount;
             pressKind = kindOf(p1);
+            return;
+        }
+        // v2.96: a robot hold that overlapped an auto-release is a hold you did not end: the
+        // game let go of it for you, so it says nothing about how long your robot jumps are.
+        // (With robot auto-release on, every sample used to be dropped - the "usual hold" then
+        // fell back to 20 ticks and every robot prediction was modelled with the wrong arc.)
+        if (pressKind == InputKind::Robot && buf.robotHeldInflight) {
+            buf.robotHeldInflight = false;
+            pressTick = -1;
             return;
         }
         if (pressTick < 0) {
@@ -1759,6 +1797,42 @@ namespace {
         if ((died || buf.ghostHitPortal) && tick < delay) {
             *end = SimEnd::StopSearch;
         }
+        // v2.96: a run where the ghost never moved is not a "safe" run. Stop / freeze triggers
+        // and hits that kill the speed off leave the player planted, and the old look-ahead then
+        // ended without a crash and called every input around it safe - the mod then "knew" the
+        // click was fine while the real player was about to be let go into the next obstacle.
+        // The run now keeps stepping until the ghost is actually moving, up to one look-ahead
+        // more, and only a run that is moving again may end as safe.
+        if (!died && !buf.ghostHitPortal && safe && buf.ghost1 && tick > delay) {
+            float x0 = buf.ghost1->getPositionX();
+            int extra = 0;
+            int cap = std::max(horizon, st(48));
+            while (prediction_policy::stoppedRun(std::abs(buf.ghost1->getPositionX() - x0) < 0.05f, extra, cap)) {
+                if (!movers.empty()) {
+                    placeMovers(tick + 1);
+                }
+                buf.simTick = tick;
+                advanceGhost(buf.ghost1, buf.tickLength > 0.001f ? buf.tickLength : TICK);
+                if (second) {
+                    advanceGhost(buf.ghost2, buf.tickLength > 0.001f ? buf.tickLength : TICK);
+                }
+                releaseAutoClicks();
+                checkGhost(layer, buf.ghost1, buf.tickLength > 0.001f ? buf.tickLength : TICK);
+                if (!buf.ghostDied && second) {
+                    checkGhost(layer, buf.ghost2, buf.tickLength > 0.001f ? buf.tickLength : TICK);
+                }
+                if (buf.ghostDied) {
+                    died = true;
+                    safe = false;
+                    break;
+                }
+                ++tick;
+                ++extra;
+            }
+            if (!died && std::abs(buf.ghost1->getPositionX() - x0) < 0.05f) {
+                safe = false;  // still planted: nothing was proven
+            }
+        }
         buf.runOrbs = static_cast<int>(buf.orbsUsed.size());
         buf.runHarmless = static_cast<int>(buf.harmless.size());
         restoreObjects();
@@ -2061,7 +2135,10 @@ namespace {
             *judgedWith = orbJudge;
         }
 
-        if (touch >= 0 && (touch <= reach || onOrb)) {
+        // v2.96: +1 tick of reach. The probe and the scan stop just short of `reach`, so an orb
+        // whose first touch was exactly on the far edge was treated as "no orb at all": an early
+        // orb click a few frames ahead fell through to the jump search and the orb was missed.
+        if (prediction_policy::orbInReach(touch, reach, onOrb)) {
             // 2. Pressing now already uses an orb (e.g. held into it).
             int now = simulate(layer, p1, p2, dual, 0, true, orbJudge, releaseAfter, orbJudge, &end);
             buf.orbNowRet = now;
@@ -2300,7 +2377,7 @@ namespace {
                     trace.empty() ? " (nothing to try)" : trace, found > 0 ? fmt::format("+{}t", found) : std::string("no pick"));
             }
         }
-        else if (touch > window && touch > 0 && touch <= probeEnd && fullOnly && !shipAlign) {
+        else if (touch > window && touch > 0 && touch <= probeEnd + 1 && fullOnly && !shipAlign) {
             // v2.94: the orb is further ahead than the alignment window. Hold the press until a
             // tick inside it that clears the whole look-ahead - this is what used to do nothing
             // at all (press applied to the game, orb missed, fall).
@@ -2372,6 +2449,20 @@ namespace {
     int dbgBestK = 0;
     int dbgBestRet = -1;
 
+    // v2.96: the last full run of a delay, so a save can be proven to be deliverable. The
+    // searches return early once a run reaches its target (or the look-ahead), so the chosen
+    // delay is re-run once with the full judgement before it is used. A search that ended
+    // because the ghost died (or a portal ended it) before the delayed input could fire never
+    // found a save: that click would never happen. It is held and searched again instead.
+    // Until the full run has happened, the save is not thrown away ("don't know").
+    bool haveLastRun = false;
+    bool lastRunDeadBeforeInput = false;
+    int lastRunDelay = 0;
+
+    bool saveDeliverable(int delay) {
+        return !haveLastRun || lastRunDelay != delay || prediction_policy::saveDelivered(buf.ghost1 != nullptr, lastRunDeadBeforeInput);
+    }
+
     // v2.7 wave scoring, the wave version of the cube's "landed safely". A wave never
     // lands, so a run that keeps going one way eventually hits a wall even in a normal
     // corridor, where you'd simply turn. So: if the run crashes, try turning back a bit
@@ -2422,8 +2513,44 @@ namespace {
     // so "pressing now crashes" only if NO release time saves it. Your usual hold is tried
     // first, then short to long holds. (Before, only your usual hold was tested, so a press
     // that needed a shorter or longer hold looked like a death and got delayed for nothing.)
-    constexpr int ROBOT_HOLDS[] = { 6, 14, 26, 45 };
     int robotUsedHold = -1;   // hold length that made the last robot run survive
+    int robotTriedHolds[8] = {};   // v2.96: hold lengths the last robotScore tried
+    int robotTriedCount = 0;
+    int robotLastBestHold = 0;     // v2.96: the hold that worked last time (tried first)
+
+    // v2.96: robot holds to try for a press, most promising first. Your usual hold comes first;
+    // then the neighbour on the side that fixes the jump; then the classic multiples of the
+    // distance covered while holding. The old list stopped at 45 ticks (about 0.19 s) and only
+    // ever used shorter hops with auto-release, so a robot jump that needed a longer hold read
+    // as a death and was delayed by a random amount.
+    int robotHoldCandidates(int usual, int maxDelay) {
+        robotTriedCount = 0;
+        int out[8] = {};
+        int n = 0;
+        auto push = [&](int hold) {
+            if (n >= 8 || !prediction_policy::robotHoldReachable(hold, usual, maxDelay, buf.robotAutoRelease)) {
+                return;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (std::abs(out[i] - hold) <= st(1)) {
+                    return;  // as good as the same hold
+                }
+            }
+            out[n++] = hold;
+        };
+        push(usual);
+        push(usual + std::max(1, st(2)));
+        push(usual - std::max(1, st(2)));
+        for (int f = 0; f < prediction_policy::ROBOT_HOLD_FRACTIONS_COUNT; ++f) {
+            push(prediction_policy::robotHoldCandidate(f, usual));
+        }
+        std::copy(out, out + n, robotTriedHolds);
+        robotTriedCount = n;
+        return n;
+    }
+
+    // `target` reached with any hold => that hold is the jump. Otherwise the hold that lives
+    // longest wins, so a press that needs the next hold in the list still gets it.
 
     // v2.73: quick pass of a robot / UFO / spider search: only the plain run per delay (your
     // usual robot hold, no extra flap / flip). Those modes tried up to 5x more runs per
@@ -2432,33 +2559,45 @@ namespace {
 
     int robotScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, int horizon, int target, SimEnd* end) {
         int usual = robotHold.pick(st(20), 50);
+        int maxDelay = st(buf.ticksAll);
+        if (buf.lowLatency) {
+            maxDelay = std::min(maxDelay, st(4));
+        }
         int best = simulateOrbs(layer, p1, p2, dual, delay, true, horizon, usual, target, end);
         robotUsedHold = usual;
-        if (best >= target || *end == SimEnd::StopSearch || quickScore || !buf.robotSmart) {
+        if (best >= target || *end == SimEnd::StopSearch) {
             return best;
         }
-        for (int hold : ROBOT_HOLDS) {
-            if (std::abs(st(hold) - usual) < st(3)) {
-                continue;
+        // v2.96: the quick pass only runs your usual hold. The full pass tries the proper hold
+        // list (v2.12's short list never reached long holds and skipped short ones unless robot
+        // auto-release was on, so "the right hold length" barely existed).
+        if (quickScore || !buf.robotSmart) {
+            return best;
+        }
+        int count = robotHoldCandidates(usual, maxDelay);
+        // v2.96: start with the hold that lived longest in the previous robot decision (the
+        // gap did not move much in a quarter of a second), then the rest.
+        if (robotLastBestHold > 0) {
+            for (int i = count - 1; i > 0; --i) {
+                if (robotTriedHolds[i] != robotLastBestHold) {
+                    continue;
+                }
+                // [usual][holdA][holdB][last] -> [usual][last][holdA][holdB]
+                std::rotate(robotTriedHolds + 1, robotTriedHolds + i, robotTriedHolds + i + 1);
+                break;
             }
-            // v2.81: only holds you can actually end up with count. A longer hold than
-            // usual is reachable (your release itself gets buffered, up to the stage's
-            // max delay), but nothing can make you let go *earlier* than you do - a
-            // shorter hold only counts with robot auto-release, which lets go for you.
-            // v2.84: the old 6-tick short-hold tolerance still excused early robot
-            // clicks that needed a hop shorter than the one you were actually doing;
-            // only a tick of measurement slack remains.
-            if (st(hold) > usual + st(buf.lowLatency ? 4 : buf.ticksAll)) {
-                continue;
-            }
-            if (!buf.robotAutoRelease && st(hold) < usual - st(1)) {
+        }
+        for (int i = 0; i < count; ++i) {
+            int hold = robotTriedHolds[i];
+            if (hold == usual) {
                 continue;
             }
             SimEnd e;
-            int ret = simulateOrbs(layer, p1, p2, dual, delay, true, horizon, st(hold), target, &e);
+            int ret = simulateOrbs(layer, p1, p2, dual, delay, true, horizon, hold, target, &e);
             if (ret > best) {
                 best = ret;
-                robotUsedHold = st(hold);
+                robotUsedHold = hold;
+                robotLastBestHold = hold;  // v2.96: try this one first next time
             }
             if (best >= target) {
                 break;
@@ -2573,6 +2712,7 @@ namespace {
         int target = needFull ? horizon : std::min(horizon, base + st(12));
         dbgBestK = 0;
         dbgBestRet = -1;
+        haveLastRun = false;
         int streak = 0;
         for (int k = 1; k <= maxDelay; ++k) {
             SimEnd end;
@@ -2586,6 +2726,19 @@ namespace {
             }
             if (ret >= target) {
                 *landed = ret;
+                haveLastRun = true;
+                lastRunDelay = k;
+                lastRunDeadBeforeInput = false;
+                // v2.96: a run that reached its target early was only judged to there. Run the
+                // chosen delay once over the whole look-ahead so the room a save leaves is known
+                // (and so a save that dies before its own input fires is not used: that is the
+                // "SAVED +Nt" you never see happen).
+                if (ret < horizon && !needFull && !quickScore) {
+                    SimEnd full;
+                    int fullRet = score(k, horizon, &full);
+                    *landed = fullRet;
+                    lastRunDeadBeforeInput = full == SimEnd::StopSearch && fullRet < k;
+                }
                 return k;
             }
             sameCrash(k, ret, base, streak);  // v2.79: log diagnostic only, keep searching
@@ -2697,7 +2850,7 @@ namespace {
     bool marginUsed = false;  // the last wave save took the +1 tick safety margin
 
     int searchWave(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool down, int horizon, int maxDelay,
-        int* landed) {
+        int* landed, bool quiet = false) {
         marginUsed = false;
         using clock = std::chrono::steady_clock;
         auto start = clock::now();
@@ -2706,6 +2859,7 @@ namespace {
         int target = horizon;
         dbgBestK = 0;
         dbgBestRet = -1;
+        haveLastRun = false;
         for (int k = 1; k <= maxDelay; ++k) {
             SimEnd end;
             int ret = waveScore(layer, p1, p2, dual, k, down, horizon, target, &end);
@@ -2718,6 +2872,9 @@ namespace {
             }
             if (ret >= target) {
                 *landed = ret;
+                haveLastRun = true;
+                lastRunDelay = k;
+                lastRunDeadBeforeInput = false;
                 // v2.10 safety margin: the first safe delay is the one that only just clears
                 // the spike corner, so a pixel of difference in the real run can still clip
                 // it. If the next two delays are safe too, take the middle one: a tick of
@@ -2727,17 +2884,178 @@ namespace {
                     if (waveScore(layer, p1, p2, dual, k + 1, down, horizon, target, &e1) >= target &&
                         waveScore(layer, p1, p2, dual, k + 2, down, horizon, target, &e2) >= target) {
                         marginUsed = true;
+                        haveLastRun = true;
+                        lastRunDelay = k + 1;
+                        lastRunDeadBeforeInput = false;
                         return k + 1;
                     }
                 }
                 return k;
             }
             if (std::chrono::duration<double, std::milli>(clock::now() - start).count() > buf.budgetMs) {
-                say("prediction budget hit at +{} ticks", k);
+                if (!quiet) {
+                    say("prediction budget hit at +{} ticks", k);
+                }
                 return 0;
             }
         }
         return 0;
+    }
+
+    // v2.96: the safety net under every mode. A click the search could not save is put into the
+    // queue (one tick out) instead of being handed to the game; while it waits, this runs the
+    // same judgement from the new spot and keeps the click in the queue for one more tick when
+    // the ghost still dies either now or before the click would fire. Every tick of your run is
+    // one tick closer to the corner, so the click lands on the first tick where it really works
+    // instead of being thrown at the game a frame early and reading "no save".
+    bool keepPendingSearch(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool down) {
+        if (!buf.pendingSearch || buf.pendingAge >= st(std::max(4, buf.deliverRoom))) {
+            return false;
+        }
+        if (!buf.smart && buf.pendingAge >= st(buf.ticksAll)) {
+            return false;  // orb-free early clicks keep the old stage limit
+        }
+        if (buf.queue.empty() || buf.queue.front().down != down) {
+            return false;
+        }
+        auto* ghost = buf.ghost1;
+        if (!ghost) {
+            return false;
+        }
+        // (Never send the button here: the whole point of holding is that the game has not seen
+        // the press yet. copyState() reads the ghost from the real player, not from the button.)
+        if (p1->m_isDead) {
+            buf.pendingSearch = false;
+            return false;
+        }
+        bool waveMode = p1->m_isDart || (p2 && p2->m_isDart);
+        bool shipMode = p1->m_isShip || (p2 && p2->m_isShip);
+        bool robotMode = p1->m_isRobot || (p2 && p2->m_isRobot);
+        bool flyerMode = waveMode || shipMode || p1->m_isBird || (p2 && p2->m_isBird) || p1->m_isSwing || (p2 && p2->m_isSwing);
+        // the same look-ahead the original decision uses for this mode
+        int horizon = flyerMode ? fullFlyerHorizon()
+            : waveMode ? fullWaveHorizon((p1->m_isDart && p1->m_vehicleSize < 1.f) || (p2 && p2->m_isDart && p2->m_vehicleSize < 1.f))
+                       : st(std::clamp(buf.groundHorizon, 48, 240));
+        if (!waveMode) {
+            horizon += st(LOOKAHEAD_TAIL);
+        }
+        int hold = robotMode ? robotHold.pick(st(20), 50) : holdEstimate();
+        // v2.96: this search starts a fresh budget. Measuring from the click that started the
+        // hold made every tick after it report "no time left" and the hold ended instantly.
+        clickStart = std::chrono::steady_clock::now();
+        clickBudget();
+        double left = buf.budgetMs - clickMs();
+        if (left < 1.0) {
+            return false;
+        }
+        buf.captureKiller = true;
+        buf.killerSeen = false;
+        buf.baseEscape = -1;
+        buf.baseCrash = -1;
+        buf.baseTouchTick = -1;
+        buf.baseTouchedDown = false;
+        buf.budgetMs = left;
+        SimEnd end = SimEnd::Ok;
+        int now = 0;
+        bool givesUp = false;
+        bool noGain = false;
+        bool waveStyle = waveMode && !buf.waveV46;
+        if (waveStyle) {
+            // cube-style wave: the same scoring the original search used (turn-aways included).
+            // The wait stays worth it while the best timed turn lives longer than pressing now.
+            dbgBestK = 0;
+            dbgBestRet = 0;
+            int landedHere = 0;
+            int found = searchWave(layer, p1, p2, dual, down, horizon, 1, &landedHere, true);
+            now = found > 0 ? horizon : std::max({ landedHere, 0, dbgBestRet });
+            givesUp = found > 0;
+            noGain = !givesUp && now < buf.pendingBase + st(8);
+        }
+        else {
+            now = simulateOrbs(layer, p1, p2, dual, 0, down, horizon, down ? hold : -1, horizon, &end);
+            givesUp = now >= horizon || end == SimEnd::StopSearch;
+            noGain = (buf.baseEscape >= 0 || buf.baseCrash > 0) && now >= buf.pendingBase;
+        }
+        buf.captureKiller = false;
+        buf.budgetMs = left;
+        if (givesUp || noGain) {
+            // safe now, or nothing waiting can beat letting the game have the click: release it
+            // on this tick (do not push it out one more).
+            buf.pendingSearch = false;
+            buf.shift = 0;  // nothing delayed is waiting any more (queueInput counts from here)
+            return false;
+        }
+        ++buf.queue.front().ticksLeft;
+        ++buf.shift;
+        ++buf.pendingAge;
+        if (buf.explain && buf.pendingAge % st(4) == 0) {
+            say("still holding the {}: nothing safe at +{}t of waiting (click dies at {}t)", down ? "press" : "release", buf.pendingAge, now);
+        }
+        return true;
+    }
+
+    // v2.96: a held click is looked for again on every tick, and a real input that arrives while
+    // it waits resolves it first: the click was yours, so it is either kept (and still searched)
+    // or handed to the game. Without this the re-search stopped the moment you clicked again.
+    void resolvePendingSearch() {
+        if (buf.resolveRunning) {
+            return;  // a press at +1t fired while this one was being resolved
+        }
+        // the +1t event this function just queued is not a new input of yours
+        if (buf.sinceResolve <= 2) {
+            return;
+        }
+        if (!buf.pendingSearch || buf.queue.empty()) {
+            buf.pendingSearch = false;
+            return;
+        }
+        struct Guard {
+            bool& flag;
+            ~Guard() { flag = false; }
+        } guard { buf.resolveRunning };
+        buf.resolveRunning = true;
+        auto* layer = GameManager::get()->m_playLayer;
+        if (!layer || !layer->m_player1) {
+            buf.pendingSearch = false;
+            return;
+        }
+        bool dual = isDual(layer);
+        auto* p1 = layer->m_player1;
+        auto* p2 = dual ? layer->m_player2 : nullptr;
+        bool down = buf.queue.front().down;
+        // drop the held event, then decide the click from where you are now
+        buf.queue.pop_front();
+        int heldShift = buf.shift;
+        if (buf.queue.empty()) {
+            buf.shift = 0;  // nothing delayed is waiting any more
+        }
+        buf.pendingSearch = false;
+        buf.budgetMs = buf.userBudget;
+        clickBudget();
+        SimEnd end;
+        bool waveMode = p1->m_isDart || (p2 && p2->m_isDart);
+        bool shipMode = p1->m_isShip || (p2 && p2->m_isShip);
+        bool robotMode = p1->m_isRobot || (p2 && p2->m_isRobot);
+        bool flyerMode = waveMode || shipMode || p1->m_isBird || (p2 && p2->m_isBird) || p1->m_isSwing || (p2 && p2->m_isSwing);
+        int horizon = flyerMode ? fullFlyerHorizon()
+            : waveMode ? fullWaveHorizon((p1->m_isDart && p1->m_vehicleSize < 1.f) || (p2 && p2->m_isDart && p2->m_vehicleSize < 1.f))
+                       : st(std::clamp(buf.groundHorizon, 48, 240));
+        if (!waveMode) {
+            horizon += st(LOOKAHEAD_TAIL);
+        }
+        int hold = robotMode ? robotHold.pick(st(20), 50) : holdEstimate();
+        int now = simulateOrbs(layer, p1, p2, dual, 0, down, horizon, down ? hold : -1, horizon, &end);
+        if (now >= horizon && !buf.train) {
+            say("held {} released to the game: safe now ({}t)", down ? "press" : "release", now);
+            sendButton(layer, down);
+            buf.releaseShift = down ? heldShift : 0;  // the press was held back, so its release is too
+            return;
+        }
+        buf.shift = 1;
+        queueInput(1, down);
+        buf.pendingSearch = true;
+        buf.pendingBase = std::max(1, now);  // held crash from here: one tick closer each time
+        buf.sinceResolve = 0;
     }
 
     // Find the smallest delay that clearly beats pressing now. 0 = don't buffer.
@@ -2752,6 +3070,7 @@ namespace {
         int target = needFull ? horizon : std::min(horizon, base + st(12));
         dbgBestK = 0;
         dbgBestRet = -1;
+        haveLastRun = false;
         int sameStreak = 0;
         int waveBestK = 0;
         int waveBestRet = base;
@@ -2793,20 +3112,30 @@ namespace {
                 // jump (Acheron's first jump: saved, then died on landing). Prefer the smallest
                 // delay whose jump lands safely; if none does, keep this one.
                 SimEnd full;
-                if (ret < horizon && simulateOrbs(layer, p1, p2, dual, k, down, horizon, releaseAfter, horizon, &full) < horizon) {
-                    for (int j = k + 1; j <= maxDelay && !overBudget(); ++j) {
-                        SimEnd e;
-                        int r = simulateOrbs(layer, p1, p2, dual, j, down, horizon, releaseAfter, horizon, &e);
-                        if (e == SimEnd::StopSearch) {
-                            break;
-                        }
-                        if (r >= horizon) {
-                            *landed = r;
-                            return j;
+                int fullRet = ret;
+                if (ret < horizon) {
+                    fullRet = simulateOrbs(layer, p1, p2, dual, k, down, horizon, releaseAfter, horizon, &full);
+                    if (fullRet < horizon) {
+                        for (int j = k + 1; j <= maxDelay && !overBudget(); ++j) {
+                            SimEnd e;
+                            int r = simulateOrbs(layer, p1, p2, dual, j, down, horizon, releaseAfter, horizon, &e);
+                            if (e == SimEnd::StopSearch) {
+                                break;
+                            }
+                            if (r >= horizon) {
+                                *landed = r;
+                                haveLastRun = true;
+                                lastRunDelay = j;
+                                lastRunDeadBeforeInput = false;
+                                return j;
+                            }
                         }
                     }
                 }
-                *landed = ret;
+                *landed = fullRet;
+                haveLastRun = true;
+                lastRunDelay = k;
+                lastRunDeadBeforeInput = full == SimEnd::StopSearch && fullRet < k;
                 return k;
             }
             if (overBudget()) {
@@ -2816,6 +3145,9 @@ namespace {
         }
         if (anyWave && waveBestK > 0) {
             *landed = waveBestRet;
+            haveLastRun = true;
+            lastRunDelay = waveBestK;
+            lastRunDeadBeforeInput = false;
             return waveBestK;
         }
         return 0;
@@ -3021,8 +3353,7 @@ namespace {
         if (tickCount < buf.pathHoldUntil || !buf.queue.empty() || tickCount % st(12) != 0) {
             return;
         }
-        bool twoPlayer = layer->m_level && layer->m_level->m_twoPlayerMode;
-        bool dual = !twoPlayer && layer->m_gameState.m_isDualMode && layer->m_player2;
+        bool dual = isDual(layer);
         auto* p2 = dual ? layer->m_player2 : nullptr;
         bool wave = p1->m_isDart || (p2 && p2->m_isDart);
         bool ship = p1->m_isShip || (p2 && p2->m_isShip);
@@ -3112,7 +3443,7 @@ namespace {
     // anything in) the normal settings apply.
     constexpr char const* PROFILE_KEYS[] = { "robust-saves", "orb-align", "orb-timing", "level-memory",
         "more-time-death-spots", "ship-buffer", "ufo-smart", "ball-smart", "swing-smart", "cbf-sync", "predict-moving-objects",
-        "training-mode" };
+        "training-mode", "hold-undelivered" };
 
     struct Globals {
         bool have = false;
@@ -3384,11 +3715,16 @@ namespace {
             return false;
         }
         // In two-player levels P2 is someone else: never simulate P1's input on it.
-        bool dual = !twoPlayer && layer->m_gameState.m_isDualMode && layer->m_player2;
+        bool dual = isDual(layer);
 
         buf.isPlayer1 = isPlayer1;
         buf.realInput = down;
         buf.shipStraight = false;
+        // v2.96: a real input while the search is still holding a click of yours resolves that
+        // click first (kept and still searched, or handed to the game if it works now).
+        if (isPlayer1 && down && buf.pendingSearch) {
+            resolvePendingSearch();
+        }
         if (buf.autoReleased) {
             // the game already let go for you: your real release has nothing left to do
             buf.autoReleased = false;
@@ -3922,6 +4258,20 @@ namespace {
             return false;
         }
 
+        // v2.96: a grounded robot release cannot change anything before you are airborne again,
+        // so there is nothing to predict - let it through untouched (delaying it only squeezes
+        // the next press; the ground robot press above is where the buffer helps).
+        if (!down && robotRelease && p1->m_isOnGround && (!p2 || p2->m_isOnGround) && !buf.groundReleaseShift) {
+            if (buf.releaseShift > 0) {
+                buf.shift = buf.releaseShift;
+                buf.releaseShift = 0;
+                queueInput(buf.shift, false);
+                return true;
+            }
+            buf.appliedInput = false;
+            return false;
+        }
+
         int landed = 0;
         int saved = 0;
         bool fromMemory = false;
@@ -4000,9 +4350,74 @@ namespace {
         if (saved <= 0) {
             say("no save: {}{} dies in {}t (max {}t, best +{}t -> {}t of {}){}", down ? "press" : "release", tickTag, base, maxDelay,
                 dbgBestK, dbgBestRet, horizon, !crashFixed ? "" : base < st(30) ? " - too late: waiting only makes it crash sooner" : " - same crash at any timing (next obstacle)");
+            // v2.96: don't just hand the click to the game. The search knows the click dies, so
+            // the queue holds it and searches again from the next tick of your run (see
+            // deliverPending): one tick closer to the corner, over and over, instead of "no save"
+            // and a raw input the prediction already knows kills you.
+            if (buf.holdUndelivered && down) {
+                decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
+                if (buf.explain) {
+                    say("holding the press anyway: searched again every tick from here");
+                }
+                buf.pendingSearch = true;
+                buf.pendingAge = 0;
+                buf.pendingBase = base;
+                buf.shift = 1;
+                queueInput(1, down);
+                return true;
+            }
             decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
             buf.appliedInput = down;
             return false;
+        }
+
+        // v2.96: a save is only a save if the delayed input actually happens. The chosen delay
+        // is re-run over the whole look-ahead: if the ghost dies (or a portal ends the run)
+        // after the tick where the input would fire, that delay works. If it dies *before*
+        // its own input fires - and nothing further out does better - the click is held in the
+        // queue and re-decided every tick instead of being queued behind a death you never get
+        // to ("SAVED +6t" and then nothing at all, which is what a barely-working buffer looks
+        // like from the outside).
+        int deliverable = -1;
+        int maxDeliverRoom = st(std::clamp(buf.deliverRoom, 4, 240));
+        auto delivers = [&](int k) {
+            if (k <= 0) {
+                return false;
+            }
+            if (saveDeliverable(k)) {
+                return true;
+            }
+            SimEnd e;
+            int fullRet = scoreAt(k, lateSave ? landed : needed, &e);
+            return prediction_policy::saveDelivered(buf.ghost1 != nullptr, e == SimEnd::StopSearch && fullRet < k);
+        };
+        if (!delivers(saved)) {
+            deliverable = 0;
+            for (int k = saved + 1; k <= std::min(maxDelay, saved + maxDeliverRoom); ++k) {
+                if (clickMs() > buf.budgetMs) {
+                    break;
+                }
+                if (delivers(k)) {
+                    deliverable = k;
+                    break;
+                }
+            }
+            if (deliverable > 0) {
+                saved = deliverable;
+                if (buf.explain) {
+                    say("save +{}t: the first timing died before the input could fire, moved further out", saved);
+                }
+            }
+            else if (buf.holdUndelivered && down) {
+                say("save +{}t cannot be delivered (the ghost dies before it fires) - the press waits and is searched again every tick", saved);
+                decided(layer, p1, p2, dual, 0, down, horizon, releaseAfter);
+                buf.pendingSearch = true;
+                buf.pendingAge = 0;
+                buf.pendingBase = base;
+                buf.shift = 1;
+                queueInput(1, true);
+                return true;
+            }
         }
 
         // v2.28 robustness check. A save can work in the exact predicted conditions and still
@@ -4090,7 +4505,20 @@ namespace {
             return false;
         }
         if (robotPress) {
-            releaseAfter = robotUsedHold;  // the path view / drift check show the hold that works
+            // v2.96: the path view / drift check show the hold that works. When the save has
+            // room on the later side, a few ticks of it go to the release itself: holding one
+            // tick too long is still fine, letting go one tick too early is not. That was the
+            // robot jump that "worked in the prediction" and still clipped the corner.
+            int slack = prediction_policy::releaseSlack(landed - saved - robotUsedHold,
+                buf.lowLatency ? 0 : st(std::clamp(buf.releaseSlack, 0, 24)));
+            releaseAfter = robotUsedHold + slack;
+            if (releaseAfter > robotUsedHold) {
+                SimEnd check;
+                int held = simulateOrbs(layer, p1, p2, dual, 0, true, horizon, releaseAfter, horizon, &check);
+                if (held < horizon) {
+                    releaseAfter = robotUsedHold;  // never trade a working hold for slack
+                }
+            }
         }
         noteSave(layer, saved);
         say("SAVED {}{} +{}t ({:g}f)  {}->{}  [max {}]{}", down ? "press" : "release", tickTag, saved, saved * TICK, base, landed, maxDelay,
@@ -4099,7 +4527,13 @@ namespace {
             : robustNote ? std::string("  (robust)")
             : fromMemory ? std::string("  (memory)")
             : cubeStyleWave && marginUsed ? std::string("  +margin")
-            : robotPress ? fmt::format("  hold {}t", robotUsedHold) : std::string());
+            : robotPress ? fmt::format("  hold {}t{}", robotUsedHold,
+                releaseAfter >= 0 ? fmt::format(" (release +{}t so the let-go can't miss)", releaseAfter - robotUsedHold) : std::string())
+                         : std::string());
+        if (robotPress && buf.explain) {
+            say("robot: usual hold {}t, tried {}{}", robotHold.pick(st(20), 50), robotTriedCount,
+                robotTriedCount > 0 ? fmt::format(" ({}..{}t)", robotTriedHolds[0], robotTriedHolds[robotTriedCount - 1]) : std::string());
+        }
         decided(layer, p1, p2, dual, saved, down, horizon, releaseAfter);
         buf.shift = saved;
         queueInput(saved - early, down);
@@ -4130,6 +4564,11 @@ namespace {
     // swallowed, and your next press works as normal.
     void tryAutoRelease(PlayLayer* layer, PlayerObject* p1) {
         if ((!buf.autoRelease && !buf.robotAutoRelease && !buf.dashAutoRelease) || buf.autoReleased || layer->m_isPlatformer) {
+            return;
+        }
+        // v2.96: never auto-release while the buffer is already holding the button back or has
+        // a delayed input queued - that is where two mechanisms used to fight over one button.
+        if (!buf.queue.empty() || (buf.realInput && buf.realInput != buf.appliedInput)) {
             return;
         }
         if (!layer->m_isPracticeMode && !buf.autoNormalRuns) {
@@ -4178,6 +4617,9 @@ namespace {
         }
         buf.autoReleased = true;
         buf.autoDash = dash;
+        // v2.96: this release isn't yours, so it must not teach the robot hold stats your
+        // jump was short (see recordRealInput).
+        buf.robotHeldInflight = true;
         sendButton(layer, false);
         say("AUTO release{}: holding dies in {}t, letting go lives {}t", dash ? " (dash)" : (robot ? " (robot)" : ""), hold, release);
     }
@@ -4186,12 +4628,18 @@ namespace {
         if (buf.sinceInput <= 998) {
             ++buf.sinceInput;
         }
+        if (buf.sinceResolve <= 998) {
+            ++buf.sinceResolve;
+        }
         if ((buf.avoidMovers || buf.predictMovers) && !watched.empty()) {
             updateWatched();
         }
+        // v2.96: a real press with nothing fighting it ends any "not a real hold" flag.
+        if (!buf.autoReleased && buf.appliedInput == buf.realInput) {
+            buf.robotHeldInflight = false;
+        }
 
-        bool twoPlayer = layer->m_level && layer->m_level->m_twoPlayerMode;
-        bool dual = !twoPlayer && layer->m_gameState.m_isDualMode && layer->m_player2;
+        bool dual = isDual(layer);
         if (!buf.shipBuffer && (player->m_isShip || (dual && layer->m_player2->m_isShip))) {
             resetPending();
             buf.autoReleased = false;
@@ -4207,12 +4655,26 @@ namespace {
         }
 
         if (buf.queue.empty()) {
-            if (buf.appliedInput != buf.realInput && !buf.autoReleased) {
+            // v2.96: a press can be held in the queue and searched again every tick; until it is
+            // let through, the game must not get the button (the click would happen where it
+            // kills). Releases still reach the game: you can only ever let go.
+            bool holdIncoming = buf.pendingSearch && buf.realInput && buf.realInput != buf.appliedInput && buf.sinceInput <= 1;
+            if (buf.appliedInput != buf.realInput && !buf.autoReleased && !holdIncoming) {
                 sendButton(layer, buf.realInput);
             }
             tryAutoRelease(layer, player);
             sweepGhostLayer();
             return;
+        }
+
+        // v2.96: a click the search could not save is held and looked at again from every new
+        // tick, so it fires on the first tick where it works instead of being dropped on the
+        // player as a certain death (or queued behind a death the ghost never survives). The
+        // check only runs when the held event is due to fire; keeping it pushes it one tick out
+        // (then the decrement below brings it back to "due next tick"), so this repeats every
+        // tick until it fires or the held click is proven safe.
+        if (!buf.queue.empty() && buf.queue.front().ticksLeft <= 0 && buf.pendingSearch) {
+            keepPendingSearch(layer, player, dual ? layer->m_player2 : nullptr, dual, buf.queue.front().down);
         }
 
         // Check before decrementing: an input queued with N ticks fires right before
@@ -4230,6 +4692,7 @@ namespace {
         }
         if (buf.queue.empty()) {
             buf.shift = 0;
+            buf.pendingSearch = false;  // v2.96: the held click fired (or was dropped)
         }
     }
 }
@@ -4254,6 +4717,8 @@ class BufferMenu : public geode::Popup {
         { "swing-smart", "Smart swing" },
         { "cbf-sync", "CBF sync" },
         { "predict-moving-objects", "Predict moving objects" },
+        { "hold-undelivered", "Hold clicks that would die" },
+        { "ground-release-shift", "Buffer grounded robot releases" },
         { nullptr, "Path view (F10)" },
         { "training-mode", "Training (hints only)" },
         { "death-heatmap", "Death heatmap" },
@@ -4387,6 +4852,9 @@ private:
         int stage = which == 0 ? 2 : which == 1 ? 3 : 6;  // 2f / 4f / 16f
         mod->setSettingValue<bool>("robust-saves", true);
         mod->setSettingValue<bool>("wave-safety-margin", which != 2);
+        // v2.96: the held-click search is what turns "corner jump" into a buffered click - it
+        // stays on in every preset (its length is the 'deliver-search-ticks' setting).
+        mod->setSettingValue<bool>("hold-undelivered", true);
         mod->setSettingValue<bool>("more-time-death-spots", which != 0);
         mod->setSettingValue<bool>("low-latency", false);
         if (which == 2) {
@@ -4626,7 +5094,7 @@ $on_mod(Loaded) {
     if (Loader::get()->isModLoaded("square3ang.cbfextrapolate")) {
         say("CBF Extrapolate detected: visual only, predictions unaffected");
     }
-    say("v2.95 loaded. F3 opens the menu, F6 cycles the stage, F10 shows the path");
+    say("v2.96 loaded. F3 opens the menu, F6 cycles the stage, F10 shows the path");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
