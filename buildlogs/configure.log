@@ -60,6 +60,6 @@ Set SKIP_BUILDING_CODEGEN to OFF to force codegen to build locally.
 -- Mod basu.input-buffer is compiling for Geode version 5.11.2
 -- Mod basu.input-buffer is compiling for Geometry Dash version 2.2081
 -- Skipping installing BasuInputBuffer
--- Configuring done (33.3s)
+-- Configuring done (34.1s)
 -- Generating done (0.3s)
 -- Build files have been written to: D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build

@@ -1,24 +1,23 @@
 [0/2] Re-checking globbed directories...
-[1/29] Building CXX object _deps/fmt-build/CMakeFiles/fmt.dir/src/os.cc.obj
-[2/29] Building CXX object _deps/fmt-build/CMakeFiles/fmt.dir/src/format.cc.obj
+[1/29] Building CXX object _deps/fmt-build/CMakeFiles/fmt.dir/src/format.cc.obj
+[2/29] Building CXX object _deps/fmt-build/CMakeFiles/fmt.dir/src/os.cc.obj
 [3/29] Linking CXX static library _deps\fmt-build\fmt.lib
-[4/29] Building CXX object _deps/asp2-build/CMakeFiles/asp.dir/Unity/unity_0_cxx.cxx.obj
-[5/29] Building CXX object _deps/arc-build/CMakeFiles/arc.dir/Unity/unity_0_cxx.cxx.obj
+[4/29] Building CXX object _deps/arc-build/CMakeFiles/arc.dir/Unity/unity_0_cxx.cxx.obj
+[5/29] Building CXX object _deps/asp2-build/CMakeFiles/asp.dir/Unity/unity_0_cxx.cxx.obj
 [6/29] Linking CXX static library _deps\asp2-build\asp.lib
 [7/29] Linking CXX static library _deps\arc-build\arc.lib
 [8/29] Running Codegen
 [9/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_9_cxx.cxx.obj
 [10/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_14_cxx.cxx.obj
 [11/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_13_cxx.cxx.obj
-[12/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_12_cxx.cxx.obj
-[13/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_11_cxx.cxx.obj
+[12/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_11_cxx.cxx.obj
+[13/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_12_cxx.cxx.obj
 [14/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_8_cxx.cxx.obj
 [15/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_10_cxx.cxx.obj
 [16/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_7_cxx.cxx.obj
 [17/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_6_cxx.cxx.obj
 [18/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_5_cxx.cxx.obj
-[19/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_4_cxx.cxx.obj
-[20/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_2_cxx.cxx.obj
+[19/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_2_cxx.cxx.obj
 In file included from D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_2_cxx.cxx:301:
 D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/_deps/bindings-src/bindings/2.2081/inline/CheckpointGameObject.cpp:32:5: warning: 'm_isColorSpriteBlack' is deprecated: This name is deprecated, use m_isObjectChildrenBlack instead of m_isColorSpriteBlack [-Wdeprecated-declarations]
    32 |     m_isColorSpriteBlack = m_checkpointActivated;
@@ -30,8 +29,8 @@ D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/_deps
    37 |     [[deprecated("This name is deprecated, use " #canonical " instead of " #alias)]] \
       |       ^
 1 warning generated.
-[21/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_1_cxx.cxx.obj
-[22/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_3_cxx.cxx.obj
+[20/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_4_cxx.cxx.obj
+[21/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_3_cxx.cxx.obj
 In file included from D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_3_cxx.cxx:91:
 D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/_deps/bindings-src/bindings/2.2081/inline/DynamicObjectAction.cpp:6:3: warning: 'm_gameObject1' is deprecated: This name is deprecated, use m_trigger instead of m_gameObject1 [-Wdeprecated-declarations]
     6 |                 m_gameObject1 = object;
@@ -313,6 +312,7 @@ D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/_deps
    37 |     [[deprecated("This name is deprecated, use " #canonical " instead of " #alias)]] \
       |       ^
 28 warnings generated.
+[22/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_1_cxx.cxx.obj
 [23/29] Building CXX object bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_0_cxx.cxx.obj
 In file included from D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/bindings/CMakeFiles/GeodeBindings.dir/Unity/unity_0_cxx.cxx:49:
 D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/_deps/bindings-src/bindings/2.2081/inline/AnimatedGameObject.cpp:39:13: warning: 'm_lastSize' is deprecated: This name is deprecated, use m_contentSize instead of m_lastSize [-Wdeprecated-declarations]
@@ -418,19 +418,15 @@ D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/_deps
 [24/29] Linking CXX static library bindings\GeodeBindings.lib
 [25/29] Building CXX object CMakeFiles/BasuInputBuffer.dir/geode-sdk-clone/entry.cpp.obj
 [26/29] Building CXX object CMakeFiles/BasuInputBuffer.dir/src/main.cpp.obj
-FAILED: [code=1] CMakeFiles/BasuInputBuffer.dir/src/main.cpp.obj 
-"C:\Program Files\LLVM\bin\clang++.exe" -DARC_FEATURE_TIME=1 -DBasuInputBuffer_EXPORTS -DGEODE_COMP_GD_VERSION=22081 -DGEODE_GD_VERSION=2.2081 -DGEODE_GD_VERSION_STRING=\"2.2081\" -DGEODE_MOD_ID=\"basu.input-buffer\" -DMAT_JSON_DYNAMIC=1 -DNOMINMAX -DPROJECT_NAME=BasuInputBuffer -D_HAS_ITERATOR_DEBUGGING=0 -ID:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include -ID:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include/Geode/cocos/include -ID:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include/Geode/cocos/extensions -ID:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include/Geode/fmod -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/bindings/bindings -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/_deps/bindings-src/bindings/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/fmt/71b2/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/tuliphook/e901/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/result/1b9c/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/json/f349/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/nontype_functional/aaa0/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/asp2/1cba/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/arc/3609/include -O3 -DNDEBUG -std=gnu++23 -D_DLL -D_MT -Xclang --dependent-lib=msvcrt -flto=thin --target=x86_64-pc-windows-msvc -Werror=return-type -MD -MT CMakeFiles/BasuInputBuffer.dir/src/main.cpp.obj -MF CMakeFiles\BasuInputBuffer.dir\src\main.cpp.obj.d -o CMakeFiles/BasuInputBuffer.dir/src/main.cpp.obj -c D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp
-D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:3055:9: error: use of undeclared identifier 'queueInput'; did you mean 'QueuedInput'?
- 3055 |         queueInput(1, down);
-      |         ^~~~~~~~~~
-D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:155:12: note: 'QueuedInput' declared here
-  155 |     struct QueuedInput {
-      |            ^
-D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:4911:10: warning: 'init' overrides a member function but is not marked 'override' [-Winconsistent-missing-override]
- 4911 |     bool init() {
+D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:4914:10: warning: 'init' overrides a member function but is not marked 'override' [-Winconsistent-missing-override]
+ 4914 |     bool init() {
       |          ^
 D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include/Geode/cocos/extensions\GUI/CCControlExtension\../../../include\../layers_scenes_transitions_nodes/CCLayer.h:317:18: note: overridden virtual function is here
   317 |     virtual bool init();
       |                  ^
-1 warning and 1 error generated.
-ninja: build stopped: subcommand failed.
+1 warning generated.
+[27/29] Linking CXX shared library basu.input-buffer.dll
+[27/29] C:\Windows\system32\cmd.exe /C "cd /D D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build && D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\my-epic-geode-cli\geode.exe package new D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better --binary D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/basu.input-buffer.dll --output D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/basu.input-buffer.geode"
+| Info | Copying sprites
+| Info | Zipping
+| Done | Successfully packaged basu.input-buffer.geode
