@@ -810,9 +810,9 @@ namespace {
         // reverse (going left), sideways, dual. copyAttributes() doesn't carry most of
         // it, the slope state above all (wave and cube riding slopes drifted without it).
         ghost->m_reverseSync = real->m_reverseSync;
-        ghost->m_reverseRelated = real->m_reverseRelated;
+        ghost->m_reverseCooldown = real->m_reverseCooldown;
         ghost->m_maybeReverseSpeed = real->m_maybeReverseSpeed;
-        ghost->m_maybeReverseAcceleration = real->m_maybeReverseAcceleration;
+        ghost->m_reverseSyncStep = real->m_reverseSyncStep;
         ghost->m_speedMultiplier = real->m_speedMultiplier;
         ghost->m_fixRobotJump = real->m_fixRobotJump;
         ghost->m_enable22Changes = real->m_enable22Changes;
@@ -824,7 +824,7 @@ namespace {
         // vertical motion
         ghost->m_yVelocityBeforeSlope = real->m_yVelocityBeforeSlope;
         ghost->m_yVelocityRelated = real->m_yVelocityRelated;
-        ghost->m_yVelocityRelated3 = real->m_yVelocityRelated3;
+        ghost->m_diagonalYStep = real->m_diagonalYStep;
         ghost->m_groundYVelocity = real->m_groundYVelocity;
         ghost->m_accelerationOrSpeed = real->m_accelerationOrSpeed;
         ghost->m_isAccelerating = real->m_isAccelerating;
@@ -4768,8 +4768,8 @@ class $modify(BufPlayLayer, PlayLayer) {
         finishDrift(" (died)");
     }
 
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) {
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) {
             return false;
         }
         dropGhosts();
