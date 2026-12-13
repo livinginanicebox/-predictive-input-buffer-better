@@ -644,8 +644,9 @@ namespace {
 
         bool copied = geode::utils::clipboard::write(text);
         std::error_code ec;
-        std::filesystem::create_directories(mod->getSaveDir(), ec);
-        std::ofstream(mod->getSaveDir() / "console-export.txt", std::ios::trunc) << text;
+        auto saveDir = mod->getSaveDir().toStdPath().unwrap();
+        std::filesystem::create_directories(saveDir, ec);
+        std::ofstream(saveDir / "console-export.txt", std::ios::trunc) << text;
         say("console {} ({} lines) + saved to console-export.txt", copied ? "copied to clipboard" : "NOT copied", exportLines.size());
     }
 
@@ -795,7 +796,7 @@ namespace {
         ghost->m_wasJumpBuffered = real->m_wasJumpBuffered;
         ghost->m_stateJumpBuffered = real->m_stateJumpBuffered;
         ghost->m_stateRingJump = real->m_stateRingJump;
-        ghost->m_stateRingJump2 = real->m_stateRingJump2;
+        ghost->m_statePreJump = real->m_statePreJump;
         ghost->m_wasRobotJump = real->m_wasRobotJump;
         ghost->m_touchedRing = real->m_touchedRing;
         ghost->m_touchedPad = real->m_touchedPad;
@@ -1209,7 +1210,7 @@ namespace {
         // v2.37: slices keyed by the real position. v2.75: _v3, a fresh start after the
         // prediction fixes of v2.61-v2.74 (old files learned from the buggy versions)
         // v2.96: Geode 6 returns asp::fs::Path from getSaveDir(); convert for std::filesystem use.
-        return (Mod::get()->getSaveDir() / "memory" / (memoryKey + "_v3.txt")).toStdPath();
+        return (Mod::get()->getSaveDir() / "memory" / (memoryKey + "_v3.txt")).toStdPath().unwrap();
     }
 
     size_t memorySpots() {
@@ -2924,7 +2925,8 @@ namespace {
     std::string lastBench;        // last result, for the stats popup
 
     std::filesystem::path benchFile() {
-        return Mod::get()->getSaveDir() / "bench" / (memoryKey + ".txt");
+        // v2.96: Geode 6 returns asp::fs::Path from getSaveDir(); convert for std::filesystem use.
+        return (Mod::get()->getSaveDir() / "bench" / (memoryKey + ".txt")).toStdPath().unwrap();
     }
 
     size_t benchSavedTicks() {
@@ -3090,8 +3092,9 @@ namespace {
         say("run check: {} | max error {:.1f}u{} | {:.0f} ms", lastBench, maxErr,
             std::abs(r.dt - buf.tickLength) > 1e-4f ? " | recorded at another frame rate" : "", ms);
         std::error_code ec;
-        std::filesystem::create_directories(Mod::get()->getSaveDir(), ec);
-        std::ofstream(Mod::get()->getSaveDir() / "run-check-results.txt", std::ios::app)
+        auto runDir = Mod::get()->getSaveDir().toStdPath().unwrap();
+        std::filesystem::create_directories(runDir, ec);
+        std::ofstream(runDir / "run-check-results.txt", std::ios::app)
             << Mod::get()->getVersion().toVString() << ' ' << memoryKey << ": " << lastBench << '\n';
     }
 
