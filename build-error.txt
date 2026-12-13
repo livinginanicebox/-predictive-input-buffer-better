@@ -4,87 +4,58 @@
 [1/4] Building CXX object CMakeFiles/BasuInputBuffer.dir/src/main.cpp.obj
 FAILED: [code=1] CMakeFiles/BasuInputBuffer.dir/src/main.cpp.obj 
 C:\Users\runneradmin\.cargo\bin\sccache "C:\Program Files\LLVM\bin\clang++.exe" -DARC_FEATURE_TIME=1 -DBasuInputBuffer_EXPORTS -DGEODE_COMP_GD_VERSION=22091 -DGEODE_GD_VERSION=2.2091 -DGEODE_GD_VERSION_STRING=\"2.2091\" -DGEODE_MOD_ID=\"basu.input-buffer\" -DMAT_JSON_DYNAMIC=1 -DNOMINMAX -DPROJECT_NAME=BasuInputBuffer -D_HAS_ITERATOR_DEBUGGING=0 -ID:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include -ID:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include/Geode/cocos/include -ID:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include/Geode/cocos/extensions -ID:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/geode-sdk-clone/loader/include/Geode/fmod -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/bindings/bindings -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/_deps/bindings-src/bindings/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/fmt/73a7/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/tuliphook/c46b/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/result/9983/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/json/f358/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/nontype_functional/aaa0/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/asp2/9972/include -isystem D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/cpm-cache/arc/e5fc/include -O3 -DNDEBUG -std=gnu++23 -D_DLL -D_MT -Xclang --dependent-lib=msvcrt -flto=thin --target=x86_64-pc-windows-msvc -Werror=return-type -Xclang -include-pch -Xclang D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/CMakeFiles/BasuInputBuffer.dir/cmake_pch.hxx.pch -Xclang -include -Xclang D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/build/CMakeFiles/BasuInputBuffer.dir/cmake_pch.hxx -MD -MT CMakeFiles/BasuInputBuffer.dir/src/main.cpp.obj -MF CMakeFiles\BasuInputBuffer.dir\src\main.cpp.obj.d -o CMakeFiles/BasuInputBuffer.dir/src/main.cpp.obj -c D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp
-D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:647:9: error: no matching function for call to 'create_directories'
-  647 |         std::filesystem::create_directories(mod->getSaveDir(), ec);
-      |         ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:3790:29: note: candidate function not viable: no known conversion from 'asp::fs::Path' to 'const path' for 1st argument
- 3790 |     _EXPORT_STD inline bool create_directories(const path& _Path, error_code& _Ec) {
-      |                             ^                  ~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:3849:29: note: candidate function not viable: requires single argument '_Path', but 2 arguments were provided
- 3849 |     _EXPORT_STD inline bool create_directories(const path& _Path) {
-      |                             ^                  ~~~~~~~~~~~~~~~~~
-D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:648:9: error: no matching constructor for initialization of 'std::ofstream' (aka 'basic_ofstream<char, char_traits<char>>')
-  648 |         std::ofstream(mod->getSaveDir() / "console-export.txt", std::ios::trunc) << text;
-      |         ^             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:179:14: note: candidate constructor not viable: no known conversion from 'Path' to 'const char *' for 1st argument
-  179 |     explicit basic_ofstream(const char* _Filename, ios_base::openmode _Mode = ios_base::out,
-      |              ^              ~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:187:14: note: candidate constructor not viable: no known conversion from 'Path' to 'const string' (aka 'const basic_string<char, char_traits<char>, allocator<char>>') for 1st argument
-  187 |     explicit basic_ofstream(
-      |              ^
-  188 |         const string& _Str, ios_base::openmode _Mode = ios_base::out, int _Prot = ios_base::_Default_open_prot)
-      |         ~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:191:14: note: candidate constructor not viable: no known conversion from 'Path' to 'const wchar_t *' for 1st argument
-  191 |     explicit basic_ofstream(
-      |              ^
-  192 |         const wchar_t* _Filename, ios_base::openmode _Mode = ios_base::out, int _Prot = ios_base::_Default_open_prot)
-      |         ~~~~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:200:14: note: candidate constructor not viable: no known conversion from 'Path' to 'const wstring' (aka 'const basic_string<wchar_t, char_traits<wchar_t>, allocator<wchar_t>>') for 1st argument
-  200 |     explicit basic_ofstream(
-      |              ^
-  201 |         const wstring& _Str, ios_base::openmode _Mode = ios_base::out, int _Prot = ios_base::_Default_open_prot)
-      |         ~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:206:14: note: candidate template ignored: requirement 'is_same_v<asp::fs::Path, std::filesystem::path>' was not satisfied [with _Ty = Path]
-  206 |     explicit basic_ofstream(
-      |              ^
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:211:14: note: candidate constructor not viable: requires single argument '_File', but 2 arguments were provided
-  211 |     explicit basic_ofstream(FILE* _File)
-      |              ^              ~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:214:5: note: candidate constructor not viable: requires single argument '_Right', but 2 arguments were provided
-  214 |     basic_ofstream(basic_ofstream&& _Right) : _Mybase(_STD addressof(_Filebuffer)) {
-      |     ^              ~~~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:237:5: note: candidate constructor not viable: requires 1 argument, but 2 were provided
-  237 |     basic_ofstream(const basic_ofstream&)            = delete;
-      |     ^              ~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\fstream:177:5: note: candidate constructor not viable: requires 0 arguments, but 2 were provided
-  177 |     basic_ofstream() : _Mybase(_STD addressof(_Filebuffer)) {}
-      |     ^
-D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:798:16: warning: 'm_stateRingJump2' is deprecated: This name is deprecated, use m_statePreJump instead of m_stateRingJump2 [-Wdeprecated-declarations]
-  798 |         ghost->m_stateRingJump2 = real->m_stateRingJump2;
+D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:813:16: warning: 'm_reverseRelated' is deprecated: This name is deprecated, use m_reverseCooldown instead of m_reverseRelated [-Wdeprecated-declarations]
+  813 |         ghost->m_reverseRelated = real->m_reverseRelated;
       |                ^
-D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\bindings\bindings\Geode\binding\PlayerObject.hpp:2279:5: note: 'm_stateRingJump2' has been explicitly marked deprecated here
- 2279 |     GEODE_DEFINE_ALIAS(m_statePreJump, m_stateRingJump2);
---
- 2396 |     GEODE_DEFINE_ALIAS(m_stateNoWallPush, m_maybeStateForce2);
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\bindings\bindings\Geode\binding\PlayerObject.hpp:2313:5: note: 'm_reverseRelated' has been explicitly marked deprecated here
+ 2313 |     GEODE_DEFINE_ALIAS(m_reverseCooldown, m_reverseRelated);
       |     ^
 D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\_deps\bindings-src\bindings\include\Geode\modify\Codegen.hpp:37:7: note: expanded from macro 'GEODE_DEFINE_ALIAS'
    37 |     [[deprecated("This name is deprecated, use " #canonical " instead of " #alias)]] \
       |       ^
-D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:1212:16: error: no viable conversion from returned value of type 'Result<std::filesystem::path>' (aka 'geode::Result<std::filesystem::path, Error>') to function return type 'std::filesystem::path'
- 1212 |         return (Mod::get()->getSaveDir() / "memory" / (memoryKey + "_v3.txt")).toStdPath();
-      |                ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:635:9: note: candidate constructor not viable: no known conversion from 'Result<std::filesystem::path>' (aka 'geode::Result<std::filesystem::path, Error>') to 'const path &' for 1st argument
-  635 |         path(const path&)                = default;
-      |         ^    ~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:636:9: note: candidate constructor not viable: no known conversion from 'Result<std::filesystem::path>' (aka 'geode::Result<std::filesystem::path, Error>') to 'path &&' for 1st argument
-  636 |         path(path&&)                     = default;
-      |         ^    ~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:641:9: note: candidate constructor not viable: no known conversion from 'Result<std::filesystem::path>' (aka 'geode::Result<std::filesystem::path, Error>') to 'string_type &&' (aka 'basic_string<wchar_t, char_traits<wchar_t>, allocator<wchar_t>> &&') for 1st argument
-  641 |         path(string_type&& _Source) : _Text(_STD move(_Source)) {}
-      |         ^    ~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:648:9: note: candidate template ignored: requirement '_Is_Source<geode::Result<std::filesystem::path, asp::fs::Error>>' was not satisfied [with _Src = Result<std::filesystem::path>]
-  648 |         path(const _Src& _Source, format = auto_format) : _Text(_Convert_Source_to_wide(_Source)) {
-      |         ^
-D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:2927:16: error: no viable conversion from returned value of type 'Path' to function return type 'std::filesystem::path'
- 2927 |         return Mod::get()->getSaveDir() / "bench" / (memoryKey + ".txt");
-      |                ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:635:9: note: candidate constructor not viable: no known conversion from 'Path' to 'const path &' for 1st argument
-  635 |         path(const path&)                = default;
-      |         ^    ~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:636:9: note: candidate constructor not viable: no known conversion from 'Path' to 'path &&' for 1st argument
-  636 |         path(path&&)                     = default;
-      |         ^    ~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\filesystem:641:9: note: candidate constructor not viable: no known conversion from 'Path' to 'string_type &&' (aka 'basic_string<wchar_t, char_traits<wchar_t>, allocator<wchar_t>> &&') for 1st argument
-  641 |         path(string_type&& _Source) : _Text(_STD move(_Source)) {}
-      |         ^    ~~~~~~~~~~~~~~~~~~~~~
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools
+D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:813:41: warning: 'm_reverseRelated' is deprecated: This name is deprecated, use m_reverseCooldown instead of m_reverseRelated [-Wdeprecated-declarations]
+  813 |         ghost->m_reverseRelated = real->m_reverseRelated;
+      |                                         ^
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\bindings\bindings\Geode\binding\PlayerObject.hpp:2313:5: note: 'm_reverseRelated' has been explicitly marked deprecated here
+ 2313 |     GEODE_DEFINE_ALIAS(m_reverseCooldown, m_reverseRelated);
+      |     ^
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\_deps\bindings-src\bindings\include\Geode\modify\Codegen.hpp:37:7: note: expanded from macro 'GEODE_DEFINE_ALIAS'
+   37 |     [[deprecated("This name is deprecated, use " #canonical " instead of " #alias)]] \
+      |       ^
+D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:815:16: warning: 'm_maybeReverseAcceleration' is deprecated: This name is deprecated, use m_reverseSyncStep instead of m_maybeReverseAcceleration [-Wdeprecated-declarations]
+  815 |         ghost->m_maybeReverseAcceleration = real->m_maybeReverseAcceleration;
+      |                ^
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\bindings\bindings\Geode\binding\PlayerObject.hpp:2318:5: note: 'm_maybeReverseAcceleration' has been explicitly marked deprecated here
+ 2318 |     GEODE_DEFINE_ALIAS(m_reverseSyncStep, m_maybeReverseAcceleration);
+      |     ^
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\_deps\bindings-src\bindings\include\Geode\modify\Codegen.hpp:37:7: note: expanded from macro 'GEODE_DEFINE_ALIAS'
+   37 |     [[deprecated("This name is deprecated, use " #canonical " instead of " #alias)]] \
+      |       ^
+D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:815:51: warning: 'm_maybeReverseAcceleration' is deprecated: This name is deprecated, use m_reverseSyncStep instead of m_maybeReverseAcceleration [-Wdeprecated-declarations]
+  815 |         ghost->m_maybeReverseAcceleration = real->m_maybeReverseAcceleration;
+      |                                                   ^
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\bindings\bindings\Geode\binding\PlayerObject.hpp:2318:5: note: 'm_maybeReverseAcceleration' has been explicitly marked deprecated here
+ 2318 |     GEODE_DEFINE_ALIAS(m_reverseSyncStep, m_maybeReverseAcceleration);
+      |     ^
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\_deps\bindings-src\bindings\include\Geode\modify\Codegen.hpp:37:7: note: expanded from macro 'GEODE_DEFINE_ALIAS'
+   37 |     [[deprecated("This name is deprecated, use " #canonical " instead of " #alias)]] \
+      |       ^
+D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:827:16: warning: 'm_yVelocityRelated3' is deprecated: This name is deprecated, use m_diagonalYStep instead of m_yVelocityRelated3 [-Wdeprecated-declarations]
+  827 |         ghost->m_yVelocityRelated3 = real->m_yVelocityRelated3;
+      |                ^
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\bindings\bindings\Geode\binding\PlayerObject.hpp:2376:5: note: 'm_yVelocityRelated3' has been explicitly marked deprecated here
+--
+ 4533 |     bool init() {
+      |          ^
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\geode-sdk-clone\loader\include\Geode\cocos\include\..\layers_scenes_transitions_nodes\CCLayer.h:317:18: note: overridden virtual function is here
+  317 |     virtual bool init();
+      |                  ^
+D:/a/-predictive-input-buffer-better/-predictive-input-buffer-better/src/main.cpp:4772:48: error: too many arguments to function call, expected 2, have 3
+ 4772 |         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) {
+      |              ~~~~~~~~~~~~~~~                   ^~~~~~~~~~~~~~~~~
+D:\a\-predictive-input-buffer-better\-predictive-input-buffer-better\build\bindings\bindings\Geode\binding\PlayLayer.hpp:723:10: note: 'init' declared here
+  723 |     bool init(GJGameLevel* level, bool dontCreateObjects);
+      |          ^    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+27 warnings and 1 error generated.
+ninja: build stopped: subcommand failed.
+=== BUILD LOG FILES ===
