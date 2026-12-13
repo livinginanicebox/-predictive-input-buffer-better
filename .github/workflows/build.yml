@@ -3,6 +3,10 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Windows
@@ -22,18 +26,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ERR=""
-          for f in $(find build -name "CMakeError.log" -o -name "CMakeConfigureLog.yaml" -o -name "*.log" 2>/dev/null | head -10); do
+          : > /tmp/build_err.txt
+          for f in $(find build -name "CMakeError.log" -o -name "CMakeConfigureLog.yaml" -o -name "*.log" 2>/dev/null | head -20); do
             echo "=== $f ===" >> /tmp/build_err.txt
-            tail -160 "$f" >> /tmp/build_err.txt 2>/dev/null || true
+            tail -200 "$f" >> /tmp/build_err.txt 2>/dev/null || true
           done
           if [ ! -s /tmp/build_err.txt ]; then
-            echo "No CMake logs found. Searching for errors..." > /tmp/build_err.txt
-            find build -maxdepth 4 -type f 2>/dev/null | head -40 >> /tmp/build_err.txt || true
+            echo "No CMake logs found. Build tree:" > /tmp/build_err.txt
+            find build -maxdepth 4 -type f 2>/dev/null | head -60 >> /tmp/build_err.txt || true
           fi
           head -c 6000 /tmp/build_err.txt > /tmp/build_err_short.txt
           BODY=$(printf 'Build failed for `%s` (run %s)\n\n```\n%s\n```' "${{ github.sha }}" "${{ github.run_id }}" "$(cat /tmp/build_err_short.txt)")
           gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -f body="$BODY" || true
+          cp /tmp/build_err_short.txt build-error.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f build-error.txt
+          git commit -m "ci: build error log [skip ci]" || true
+          git push origin "HEAD:${{ github.ref_name }}" || true
           exit 1
   package:
     name: Package builds
