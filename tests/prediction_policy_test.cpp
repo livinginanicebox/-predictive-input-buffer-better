@@ -76,7 +76,10 @@ int main2() {
     assert(orbLateSave(10, 60, 200, 0, 20));      // late line off: just must live longer
     assert(!orbLateSave(10, 25, 200, 0, 20));     // not clearly longer than the click
     assert(orbLateSave(10, 95, 200, 90, 20));     // past the late-crash line
-    assert(!orbLateSave(10, 80, 200, 90, 20));    // dies at the orb itself
+    assert(!orbLateSave(10, 50, 200, 90, 20));    // better, but still dies too soon to trust
+    assert(orbLateSave(4, 70, 200, 90, 8));       // v2.96: missed/bad click dies immediately, orb timing survives much longer
+    assert(!orbLateSave(30, 70, 200, 90, 8));     // v2.96: "now" wasn't an immediate miss, keep the late-crash line
+    assert(!orbLateSave(4, 20, 200, 90, 8));      // v2.96: still too short to be a real orb save
     assert(!orbLateSave(200, 300, 200, 0, 20));   // the click already cleared: nothing to save
     // full clear is always usable; a dying click + a clearly later tick is the v2.95 fix
     assert(orbPickUsable(true, false, true, false, true, true, false));

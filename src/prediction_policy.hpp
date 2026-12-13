@@ -85,8 +85,18 @@ namespace prediction_policy {
     // "nothing beats my click" pass-through that let an early orb click kill you. It must buy
     // at least ORB_RETIME_MARGIN over your click and reach the late-crash line (unless that
     // line is off), the same best-effort rule the main search uses.
+    // v2.96: also accept when the current click dies almost immediately (a missed / bad orb
+    // timing) and the candidate actually activates the orb and survives much longer. Without
+    // this, tight orb sections where nothing reaches the late-crash line made orb buffering
+    // "do nothing" and the bad click went through untouched.
     constexpr bool orbLateSave(int now, int ret, int horizon, int lateLine, int margin) {
-        return now < horizon && ret > now + margin && (lateLine <= 0 || ret >= lateLine);
+        if (now >= horizon || ret <= now + margin) {
+            return false;
+        }
+        if (lateLine <= 0 || ret >= lateLine) {
+            return true;
+        }
+        return now <= margin * 2 && ret >= margin * 3;
     }
 
     // v2.95: which tick inside the orb may be used instead of the click you made.

@@ -1,4 +1,4 @@
-// Click Before Frames v2.95 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
+// Click Before Frames v2.96 (cube-style wave, wave auto-release, orb alignment, full ghost state, drift check, in-game console on F9)
 //
 // When you click (or release, in wave / robot), a hidden "ghost" player is simulated
 // ahead with your input. If the ghost dies, the input is retried with 1..N ticks of
@@ -2149,10 +2149,20 @@ namespace {
             {
                 // 3. Every delay while you're inside the orb whose press really uses it and
                 //    doesn't crash sooner than missing it would. v2.16: the one that lives
-                //    longest wins (earliest on a tie), instead of simply the first that hits
-                //    the orb: where in the orb you click changes where the orb sends you.
+                //    longest wins, instead of simply the first that hits the orb: where in the orb
+                //    you click changes where the orb sends you.
+                // v2.96: never press a tick before you are actually in the orb. The scan used to
+                // start at touch-1 and to break ties by picking the earliest delay, which fired the
+                // buffered click at the early edge of the orb (or even one tick before contact,
+                // jumping early on the ground) and got you killed. Start at the first contact
+                // tick, and when several ticks are equally good pick the MIDDLE of that range
+                // (rounded late) so the click lands safely inside the orb, not on its edge.
                 int bestRet = -1;
+                int bestStart = -1, bestEnd = -1;
+                int bestCurStart = -1, bestCurEnd = -1;
                 int fallbackK = 0, fallbackRet = -1;
+                int fallbackStart = -1, fallbackEnd = -1;
+                int fallbackCurStart = -1, fallbackCurEnd = -1;
                 // v2.95: a ground press whose jump is a death, or a press sitting on an orb,
                 // is an orb click just like an airborne one - its fallback onto the orb used to
                 // be disabled (preferOrb was "airborne only"), so the dying jump went through.
@@ -2162,7 +2172,8 @@ namespace {
                 // on - a prediction that is a fraction of a tick off would put the press outside
                 // the orb and the click would do nothing at all.
                 int endK = retimingOrb ? std::min(scanEnd, std::max(touch + 1, lastTouch)) : scanEnd;
-                for (int k = std::max(1, touch - 1); k <= endK; ++k) {
+                int startK = std::max(1, touch);
+                for (int k = startK; k <= endK; ++k) {
                     if (k > legacyAlignEnd && clickMs() > buf.budgetMs) {
                         break;
                     }
@@ -2175,9 +2186,31 @@ namespace {
                         break;
                     }
                     // Even if no path is predicted safe, preserve the requested first orb.
-                    if (prediction_policy::betterOrbFallback(wantOrb, uses, ret, fallbackRet)) {
-                        fallbackK = k;
-                        fallbackRet = ret;
+                    // Prefer the middle of the best-survival activating contiguous range (not the earliest).
+                    if (wantOrb && uses) {
+                        if (ret > fallbackRet) {
+                            fallbackRet = ret;
+                            fallbackCurStart = fallbackCurEnd = k;
+                            fallbackStart = fallbackEnd = k;
+                        }
+                        else if (ret == fallbackRet && fallbackRet >= 0) {
+                            if (fallbackCurEnd == k - 1) {
+                                fallbackCurEnd = k;
+                            }
+                            else {
+                                fallbackCurStart = fallbackCurEnd = k;
+                            }
+                            if (fallbackCurEnd - fallbackCurStart >= fallbackEnd - fallbackStart) {
+                                fallbackStart = fallbackCurStart;
+                                fallbackEnd = fallbackCurEnd;
+                            }
+                        }
+                        else {
+                            fallbackCurStart = fallbackCurEnd = -1;
+                        }
+                    }
+                    else {
+                        fallbackCurStart = fallbackCurEnd = -1;
                     }
                     // v2.82: track the longest fully-safe tick run, centre picked below
                     if (uses && ret >= orbJudge) {
@@ -2226,17 +2259,40 @@ namespace {
                     bool needsFull = fullOnly || (!retimingOrb && k > legacyAlignEnd);
                     if (!prediction_policy::orbPickUsable(uses, retimingOrb, full, late, needsFull, dying,
                             retimingOrb ? ret > now : ret >= now)) {
+                        bestCurStart = bestCurEnd = -1;
                         continue;
                     }
                     if (ret > bestRet) {
                         bestRet = ret;
-                        found = k;
-                        *landed = ret;
+                        bestCurStart = bestCurEnd = k;
+                        bestStart = bestEnd = k;
+                    }
+                    else if (ret == bestRet && bestRet >= 0) {
+                        if (bestCurEnd == k - 1) {
+                            bestCurEnd = k;
+                        }
+                        else {
+                            bestCurStart = bestCurEnd = k;
+                        }
+                        if (bestCurEnd - bestCurStart >= bestEnd - bestStart) {
+                            bestStart = bestCurStart;
+                            bestEnd = bestCurEnd;
+                        }
+                    }
+                    else {
+                        bestCurStart = bestCurEnd = -1;
                     }
                 }
+                if (fallbackStart >= 0) {
+                    fallbackK = (fallbackStart + fallbackEnd + 1) / 2;
+                }
                 if (safeStart >= 0) {
-                    found = (safeStart + safeEnd) / 2;
+                    found = (safeStart + safeEnd + 1) / 2;
                     *landed = orbJudge;
+                }
+                else if (bestStart >= 0) {
+                    found = (bestStart + bestEnd + 1) / 2;
+                    *landed = bestRet;
                 }
                 if (retimingOrb && found > 0) {
                     // v2.87/v2.88: a re-timed orb click should work in a real run too, not only at
@@ -2315,7 +2371,9 @@ namespace {
             int endK = std::min({ lastTouch >= touch ? lastTouch + 1 : touch + st(6), touch + st(6), probeEnd });
             int runStart = -1, safeStart = -1, safeEnd = -1;
             int lateK = 0, lateRet = -1;
-            for (int k = std::max(1, touch - 1); k <= endK; ++k) {
+            int lateStart = -1, lateEnd = -1;
+            int lateCurStart = -1, lateCurEnd = -1;
+            for (int k = std::max(1, touch); k <= endK; ++k) {
                 if (clickMs() > buf.budgetMs) {
                     break;
                 }
@@ -2339,14 +2397,38 @@ namespace {
                 else {
                     runStart = -1;
                 }
-                if (uses && ret > lateRet && prediction_policy::orbLateSave(now, ret, farHorizon,
+                if (uses && prediction_policy::orbLateSave(now, ret, farHorizon,
                         buf.lateCrash > 0 ? st(buf.lateCrash) : 0, st(ORB_RETIME_MARGIN))) {
-                    lateK = k;
-                    lateRet = ret;
+                    if (ret > lateRet) {
+                        lateRet = ret;
+                        lateCurStart = lateCurEnd = k;
+                        lateStart = lateEnd = k;
+                    }
+                    else if (ret == lateRet && lateRet >= 0) {
+                        if (lateCurEnd == k - 1) {
+                            lateCurEnd = k;
+                        }
+                        else {
+                            lateCurStart = lateCurEnd = k;
+                        }
+                        if (lateCurEnd - lateCurStart >= lateEnd - lateStart) {
+                            lateStart = lateCurStart;
+                            lateEnd = lateCurEnd;
+                        }
+                    }
+                    else {
+                        lateCurStart = lateCurEnd = -1;
+                    }
+                }
+                else {
+                    lateCurStart = lateCurEnd = -1;
                 }
             }
+            if (lateStart >= 0) {
+                lateK = (lateStart + lateEnd + 1) / 2;
+            }
             if (safeStart >= 0) {
-                found = (safeStart + safeEnd) / 2;
+                found = (safeStart + safeEnd + 1) / 2;
                 *landed = farHorizon;
                 buf.orbWasTiming = false;
             }
@@ -2354,6 +2436,7 @@ namespace {
                 // v2.95: best effort, only when the click you made is itself a death - this
                 // timing is the orb's click and it pushes the crash plainly further out. A
                 // press that already works is never swapped for one that dies later.
+                // v2.96: pick the middle of the best late-survival range, not the earliest edge.
                 found = lateK;
                 *landed = lateRet;
                 buf.orbWasTiming = false;
@@ -3658,7 +3741,10 @@ namespace {
             bool originalOrbUsed = false;
             // Previously failed saves should not permanently block an airborne orb
             // press: the player may still want that orb despite a predicted death.
-            int k = memorySaysSkip(sliceOf(p1)) && grounded
+            // v2.96: and don't block a press that is already on an orb - the memory skip is a
+            // heuristic for bad ghost spots, but ignoring an orb the player is literally
+            // touching is what made orb buffering "do nothing" at some spots.
+            int k = (memorySaysSkip(sliceOf(p1)) && grounded && !touchingOrb)
                 ? 0
                 : alignOrb(layer, p1, p2, dual, horizon, releaseAfter, memoryDelay(sliceOf(p1)), &orbLanded, fullOnlyAlign, !grounded, grounded,
                       originalOrbUsed, &orbJudged, anyShip);
