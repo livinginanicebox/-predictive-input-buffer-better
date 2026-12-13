@@ -1,4 +1,4 @@
-#name: Build Mod
+name: Build Mod
 on:
   workflow_dispatch:
   push:
@@ -10,10 +10,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build the mod
+        id: build
         uses: geode-sdk/build-geode-mod@main
+        continue-on-error: true
         with:
           sdk: given
           combine: true
+      - name: Report build errors
+        if: steps.build.outcome == 'failure'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ERR=""
+          for f in $(find build -name "CMakeError.log" -o -name "CMakeConfigureLog.yaml" -o -name "*.log" 2>/dev/null | head -10); do
+            echo "=== $f ===" >> /tmp/build_err.txt
+            tail -160 "$f" >> /tmp/build_err.txt 2>/dev/null || true
+          done
+          if [ ! -s /tmp/build_err.txt ]; then
+            echo "No CMake logs found. Searching for errors..." > /tmp/build_err.txt
+            find build -maxdepth 4 -type f 2>/dev/null | head -40 >> /tmp/build_err.txt || true
+          fi
+          head -c 6000 /tmp/build_err.txt > /tmp/build_err_short.txt
+          BODY=$(printf 'Build failed for `%s` (run %s)\n\n```\n%s\n```' "${{ github.sha }}" "${{ github.run_id }}" "$(cat /tmp/build_err_short.txt)")
+          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -f body="$BODY" || true
+          exit 1
   package:
     name: Package builds
     runs-on: ubuntu-latest
