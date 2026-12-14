@@ -4124,6 +4124,18 @@ namespace {
         refreshPanel();
     }
 
+    // Geode's settings popup updates the setting values without calling readSettings().
+    // Auto-release runs continuously during a level, so refresh its controls at the point
+    // of use instead of leaving a stale `true` cached after the player turns it off.
+    void refreshAutoReleaseSettings() {
+        auto* mod = Mod::get();
+        buf.autoRelease = mod->getSettingValue<bool>("wave-auto-release");
+        buf.robotAutoRelease = mod->getSettingValue<bool>("robot-auto-release");
+        buf.dashAutoRelease = mod->getSettingValue<bool>("dash-auto-release");
+        buf.autoNormalRuns = mod->getSettingValue<bool>("auto-release-normal-runs");
+        buf.autoWindow = static_cast<int>(mod->getSettingValue<int64_t>("auto-release-window"));
+    }
+
     // v2.4 wave auto-release (practice mode only): while you hold in wave, check every
     // tick whether holding crashes within the next `autoWindow` ticks. If it does and
     // letting go now clearly survives longer, let go for you. Your own release later is
@@ -4183,6 +4195,8 @@ namespace {
     }
 
     void deliverPending(PlayLayer* layer, PlayerObject* player) {
+        // Settings-popup edits don't call readSettings(); refresh before this tick's auto-release check.
+        refreshAutoReleaseSettings();
         if (buf.sinceInput <= 998) {
             ++buf.sinceInput;
         }
