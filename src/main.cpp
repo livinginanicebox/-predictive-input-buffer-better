@@ -57,7 +57,7 @@ using namespace geode::prelude;
 
 namespace {
     std::filesystem::path modSaveDirPath() {
-        return Mod::get()->getSaveDir().toStdPath();
+        return Mod::get()->getSaveDir().toStdPath().unwrapOrDefault();
     }
 
     constexpr int HOOK_PRIORITY = -1000000;
@@ -842,9 +842,9 @@ namespace {
         ghost->m_lastFlipTime = real->m_lastFlipTime;
         ghost->m_lastSpiderFlipTime = real->m_lastSpiderFlipTime;
         ghost->m_lastGroundedPos = real->m_lastGroundedPos;
-        ghost->m_blackOrbRelated = real->m_blackOrbRelated;
-        ghost->m_padRingRelated = real->m_padRingRelated;
-        ghost->m_ringJumpRelated = real->m_ringJumpRelated;
+        ghost->m_lastSlopeSnapOffset = real->m_lastSlopeSnapOffset;
+        ghost->m_ringJumpedSincePress = real->m_ringJumpedSincePress;
+        ghost->m_usedRingThisStep = real->m_usedRingThisStep;
 
         // slopes
         ghost->m_isOnSlope = real->m_isOnSlope;
@@ -897,12 +897,10 @@ namespace {
         ghost->m_affectedByForces = real->m_affectedByForces;
         ghost->m_stateBoostX = real->m_stateBoostX;
         ghost->m_stateBoostY = real->m_stateBoostY;
-        ghost->m_stateNoStickX = real->m_stateNoStickX;
-        ghost->m_stateNoStickY = real->m_stateNoStickY;
         ghost->m_stateHitHead = real->m_stateHitHead;
         ghost->m_stateNoAutoJump = real->m_stateNoAutoJump;
         ghost->m_stateScale = real->m_stateScale;
-        ghost->m_maybeStateForce2 = real->m_maybeStateForce2;
+        ghost->m_stateNoWallPush = real->m_stateNoWallPush;
     }
 
     // Your recent input timings, so predictions model what you actually do instead of
