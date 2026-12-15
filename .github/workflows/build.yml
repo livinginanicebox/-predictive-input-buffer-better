@@ -57,11 +57,29 @@ jobs:
           fi
           python - "$GEODE_DIAGNOSTICS_LOG" <<'PY'
           from pathlib import Path
+          import re
           import sys
 
-          output = Path(sys.argv[1]).read_text(errors="replace")[-12000:]
-          output = output.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-          print(f"::error title=Captured Geode and CMake output::{output}")
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          marker = re.compile(r"\berror:|fatal error:|CMake Error|FAILED:|ninja: build stopped|error generated", re.IGNORECASE)
+          hits = [i for i, line in enumerate(lines) if marker.search(line)]
+          if hits:
+              ranges = []
+              for hit in hits:
+                  start, end = max(0, hit - 2), min(len(lines), hit + 5)
+                  if ranges and start <= ranges[-1][1]:
+                      ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+                  else:
+                      ranges.append((start, end))
+              output = f"{len(hits)} failure marker(s) in {len(lines)} captured lines.\n"
+              output += "\n".join("\n".join(lines[start:end]) for start, end in ranges)
+          else:
+              output = "No compiler/CMake error marker found. Final build output:\n" + "\n".join(lines[-60:])
+
+          chunks = [output[i:i + 2400] for i in range(0, len(output), 2400)] or ["No captured output."]
+          for index, chunk in enumerate(chunks, 1):
+              escaped = chunk.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title=Build diagnostics {index}/{len(chunks)}::{escaped}")
           PY
   package:
     name: Package builds
