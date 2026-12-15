@@ -9,11 +9,60 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare build diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          diagnostics_dir="$(cygpath -u "$RUNNER_TEMP")"
+          diagnostics_file="$diagnostics_dir/geode-build-output.log"
+          bash_env_file="$diagnostics_dir/geode-build-diagnostics.sh"
+          cat > "$bash_env_file" <<'EOF'
+          geode() {
+            local executable status
+            executable="$(type -P geode)"
+            if [ -z "$executable" ]; then
+              echo "geode executable not found" >&2
+              return 127
+            fi
+            "$executable" "$@" 2>&1 | tee -a "$GEODE_DIAGNOSTICS_LOG"
+            status=${PIPESTATUS[0]}
+            return "$status"
+          }
+          cmake() {
+            local executable status
+            executable="$(type -P cmake)"
+            if [ -z "$executable" ]; then
+              echo "cmake executable not found" >&2
+              return 127
+            fi
+            "$executable" "$@" 2>&1 | tee -a "$GEODE_DIAGNOSTICS_LOG"
+            status=${PIPESTATUS[0]}
+            return "$status"
+          }
+          EOF
+          echo "BASH_ENV=$bash_env_file" >> "$GITHUB_ENV"
+          echo "GEODE_DIAGNOSTICS_LOG=$diagnostics_file" >> "$GITHUB_ENV"
       - name: Build the mod
         uses: geode-sdk/build-geode-mod@main
         with:
           sdk: given
           combine: true
+      - name: Report build diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          if [ ! -s "$GEODE_DIAGNOSTICS_LOG" ]; then
+            echo "::error title=Build diagnostics::No Geode or CMake output was captured; the failure likely occurred before the SDK build commands."
+            exit 0
+          fi
+          python - "$GEODE_DIAGNOSTICS_LOG" <<'PY'
+          from pathlib import Path
+          import sys
+
+          output = Path(sys.argv[1]).read_text(errors="replace")[-12000:]
+          output = output.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=Captured Geode and CMake output::{output}")
+          PY
   package:
     name: Package builds
     runs-on: ubuntu-latest
